@@ -338,7 +338,7 @@ EOF
 
 # Backstop for unexpected errors in top-level (non-module) code. Modules
 # are subshells invoked as `module || rc=$?`, so this never fires for them.
-# shellcheck disable=SC2317  # invoked via trap
+# shellcheck disable=SC2317,SC2329  # invoked via trap
 on_unexpected_error() {
     local line="$1"
     local cmd="$2"
@@ -362,7 +362,7 @@ trap 'on_unexpected_error "${LINENO}" "${BASH_COMMAND}"' ERR
 # on_signal SIGNAME EXITCODE -- systemd stop/TimeoutStartSec, shutdown, or
 # Ctrl-C. systemd signals the whole cgroup, so the running restic exits and
 # bash then runs this trap.
-# shellcheck disable=SC2317  # invoked via trap
+# shellcheck disable=SC2317,SC2329  # invoked via trap
 on_signal() {
     local sig="$1"
     local code="$2"
