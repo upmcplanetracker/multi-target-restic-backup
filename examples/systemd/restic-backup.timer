@@ -1,15 +1,13 @@
+# /etc/systemd/system/restic-backup.timer
 [Unit]
-Description=Run restic-backup.service daily
+Description=Run restic-backup daily
 
 [Timer]
-# Adjust to taste. See `man systemd.time` for OnCalendar syntax.
+# See `man systemd.time`. install.sh --time HH:MM rewrites this line.
 OnCalendar=*-*-* 03:00:00
-# If the machine was off/asleep at the scheduled time, run as soon as
-# possible after boot instead of skipping the day entirely.
+# Missed while powered off? Run at next boot instead of skipping the day.
 Persistent=true
-# Spread actual start time up to 10 minutes after OnCalendar, to avoid
-# every machine on a network hitting a shared NAS/S3 endpoint at the
-# exact same second.
+# Spread start time so several machines don't hit the same NAS/bucket at once.
 RandomizedDelaySec=600
 
 [Install]

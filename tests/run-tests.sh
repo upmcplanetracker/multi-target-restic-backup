@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+#
+# tests/run-tests.sh -- integration tests for restic-backup.sh.
+#
+# Runs the real script against real restic, using throwaway directories
+# and tmpfs mounts. Nothing outside a temporary directory is touched.
+#
+# Requirements: root (tmpfs mounts, root-owned secret files), restic >= 0.17,
+# findmnt, flock, timeout.
+#
+# Usage:
+#   sudo tests/run-tests.sh                      # uses `restic` from PATH
+#   sudo RESTIC=/path/to/restic tests/run-tests.sh
+#   sudo tests/run-tests.sh test_name ...        # run selected tests only
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly REPO_ROOT
+readonly SCRIPT="${REPO_ROOT}/restic-backup.sh"
+readonly REAL_RESTIC="${RESTIC:-$(command -v restic || true)}"
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "tests must run as root" >&2
+    exit 2
+fi
+if [[ ! -x "${REAL_RESTIC}" ]]; then
+    echo "restic not found; set RESTIC=/path/to/restic" >&2
+    exit 2
+fi
+
+WORK="$(mktemp -d /tmp/restic-backup-tests.XXXXXX)"
+readonly WORK
+declare -a MOUNTS=()
+PASS=0
+FAIL=0
+declare -a FAILED_TESTS=()
+
+cleanup() {
+    local m
+    for m in "${MOUNTS[@]}"; do
+        umount "${m}" 2>/dev/null || true
+    done
+    rm -rf "${WORK}"
+}
+trap cleanup EXIT
+
+# ---- Fixture helpers ------------------------------------------------------------
+
+# new_env NAME -- fresh test directory $T with source data, secrets, a mail
+# stub, a restic shim and a base local-only config ($T/etc/backup.env).
+new_env() {
+    T="${WORK}/$1"
+    mkdir -p "${T}"/{src/docs,etc,bin,log,run,targets}
+    echo "hello" > "${T}/src/docs/a.txt"
+    echo "world" > "${T}/src/b.txt"
+    echo "local-pw" > "${T}/etc/local.pass"
+    echo "target-pw" > "${T}/etc/target.pass"
+    chmod 600 "${T}"/etc/*.pass
+
+    # mail stub: append subject + body to $T/mail.out
+    cat > "${T}/bin/mail" <<EOF
+#!/usr/bin/env bash
+{ echo "SUBJECT: \$2"; cat; echo "=====END"; } >> "${T}/mail.out"
+EOF
+    # restic shim: logs each subcommand + whether S3 creds are visible;
+    # behaviour switches via marker files in \$T.
+    cat > "${T}/bin/restic" <<EOF
+#!/usr/bin/env bash
+sub=""
+for a in "\$@"; do case "\$a" in backup|copy|forget|check|init|cat) sub="\$a"; break;; esac; done
+echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
+if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
+if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30; fi
+exec "${REAL_RESTIC}" "\$@"
+EOF
+    chmod 755 "${T}/bin/mail" "${T}/bin/restic"
+
+    cat > "${T}/etc/backup.env" <<EOF
+BACKUP_SOURCE=${T}/src
+LOCAL_REPO=${T}/local-repo
+LOCAL_PASSWORD_FILE=${T}/etc/local.pass
+LOCAL_TMP=${T}/tmp
+LOCK_FILE=${T}/run/lock
+LOG_FILE=${T}/log/backup.log
+RESTIC_BIN=${T}/bin/restic
+RESTIC_HOST=testhost
+MAIL_TO=test@example.com
+NOTIFY_CMD='cat > "${T}/notify.body"; echo "\${RB_STATUS}|\${RB_SUBJECT}" >> "${T}/notify.log"'
+MOUNT_RECOVER_ATTEMPTS=1
+MOUNT_TRIGGER_TIMEOUT=2
+MOUNT_RETRY_DELAY=0
+MOUNT_FALLBACK_TIMEOUT=2
+EOF
+    chmod 600 "${T}/etc/backup.env"
+}
+
+# cfg LINE... -- append lines to the test config.
+cfg() {
+    printf '%s\n' "$@" >> "${T}/etc/backup.env"
+}
+
+# mount_tmpfs DIR -- mount a tmpfs at DIR (registered for cleanup).
+mount_tmpfs() {
+    mkdir -p "$1"
+    mount -t tmpfs tmpfs "$1"
+    MOUNTS+=("$1")
+}
+
+# run_backup [ARGS...] -- run the script with the test config; sets RC.
+# AWS_* are cleared so credentials from the calling environment can't mask
+# a leak between targets.
+run_backup() {
+    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+        PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        "${SCRIPT}" "$@" "${T}/etc/backup.env" > "${T}/stdout" 2>&1
+    RC=$?
+}
+
+# snapshot_count REPO [PASSWORD_FILE]
+snapshot_count() {
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "$1" --password-file "${2:-${T}/etc/local.pass}" \
+        snapshots --json 2>/dev/null | grep -o '"short_id"' | wc -l
+}
+
+# ---- Assertions -------------------------------------------------------------------
+CURRENT_OK=1
+fail_check() {
+    echo "    FAIL: $*"
+    CURRENT_OK=0
+}
+assert_rc()        { [[ "${RC}" -eq "$1" ]] || fail_check "exit code ${RC}, expected $1"; }
+assert_log()       { grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || grep -qF -- "$1" "${T}/stdout" || fail_check "log lacks: $1"; }
+assert_no_log()    { ! grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || fail_check "log unexpectedly has: $1"; }
+assert_mail()      { grep '^SUBJECT: ' "${T}/mail.out" 2>/dev/null | grep -qF -- "$1" || fail_check "no mail with subject containing: $1"; }
+assert_no_mail()   { [[ ! -s "${T}/mail.out" ]] || fail_check "unexpected mail: $(grep SUBJECT "${T}/mail.out" | head -1)"; }
+assert_notify()    { grep -q "^$1|" "${T}/notify.log" 2>/dev/null || fail_check "NOTIFY_CMD not called with status $1"; }
+assert_empty_dir() { [[ -z "$(ls -A "$1" 2>/dev/null)" ]] || fail_check "$1 is not empty"; }
+assert_eq()        { [[ "$1" == "$2" ]] || fail_check "${3:-value}: got '$1', expected '$2'"; }
+
+# ---- Tests --------------------------------------------------------------------------
+
+test_local_only_success() {
+    new_env "${FUNCNAME[0]}"
+    run_backup
+    assert_rc 0
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots"
+    assert_log "completed successfully"
+    assert_no_mail
+    assert_notify success
+}
+
+test_multiple_sources_array() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/src2"; echo x > "${T}/src2/x"
+    cfg "BACKUP_SOURCE=(${T}/src ${T}/src2)"
+    run_backup
+    assert_rc 0
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" \
+        ls latest 2>/dev/null | grep -q "/src2/x" || fail_check "second source not in snapshot"
+}
+
+test_path_target_mounted_copies_with_chunker() {
+    new_env "${FUNCNAME[0]}"
+    mount_tmpfs "${T}/targets/nas"
+    cfg 'ENABLED_TARGETS="nas"' \
+        "TARGET_NAS_TYPE=path" \
+        "TARGET_NAS_REPO=${T}/targets/nas/repo" \
+        "TARGET_NAS_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
+        "TARGET_NAS_MOUNT_FSTYPE=tmpfs"
+    run_backup
+    assert_rc 0
+    assert_eq "$(snapshot_count "${T}/targets/nas/repo" "${T}/etc/target.pass")" 1 "target snapshots"
+    local poly_local poly_target
+    poly_local="$("${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" cat config | grep -o '"chunker_polynomial": *"[0-9a-f]*"')"
+    poly_target="$("${REAL_RESTIC}" -r "${T}/targets/nas/repo" --password-file "${T}/etc/target.pass" cat config | grep -o '"chunker_polynomial": *"[0-9a-f]*"')"
+    assert_eq "${poly_target}" "${poly_local}" "chunker params"
+}
+
+test_unmounted_target_refused_others_continue() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/targets/nas" "${T}/targets/disk2"
+    cfg 'ENABLED_TARGETS="nas disk2"' \
+        "TARGET_NAS_TYPE=path" \
+        "TARGET_NAS_REPO=${T}/targets/nas/repo" \
+        "TARGET_NAS_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
+        "TARGET_DISK2_TYPE=path" \
+        "TARGET_DISK2_REPO=${T}/targets/disk2/repo" \
+        "TARGET_DISK2_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup
+    assert_rc 1
+    assert_empty_dir "${T}/targets/nas"
+    assert_log "refusing to touch"
+    assert_eq "$(snapshot_count "${T}/targets/disk2/repo" "${T}/etc/target.pass")" 1 "disk2 snapshots"
+    assert_mail "FAILED (1 of 4 steps)"
+    assert_notify failure
+}
+
+test_wrong_fstype_refused() {
+    new_env "${FUNCNAME[0]}"
+    mount_tmpfs "${T}/targets/nas"
+    cfg 'ENABLED_TARGETS="nas"' \
+        "TARGET_NAS_TYPE=path" \
+        "TARGET_NAS_REPO=${T}/targets/nas/repo" \
+        "TARGET_NAS_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
+        "TARGET_NAS_MOUNT_FSTYPE=nfs,nfs4"
+    run_backup
+    assert_rc 1
+    assert_empty_dir "${T}/targets/nas"
+    assert_log "is not mounted as nfs,nfs4"
+}
+
+test_wrong_password_no_init() {
+    new_env "${FUNCNAME[0]}"
+    "${REAL_RESTIC}" -r "${T}/targets/repo" --password-file "${T}/etc/target.pass" init -q >/dev/null
+    local before; before="$(sha256sum "${T}/targets/repo/config")"
+    echo "nope" > "${T}/etc/wrong.pass"; chmod 600 "${T}/etc/wrong.pass"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/wrong.pass"
+    run_backup
+    assert_rc 1
+    assert_log "wrong password"
+    assert_eq "$(sha256sum "${T}/targets/repo/config")" "${before}" "target config unchanged"
+    # exactly one init: the local repo's. None for the target.
+    assert_eq "$(grep -c '^init' "${T}/restic-calls.log")" 1 "restic init calls"
+}
+
+test_auto_init_no() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'AUTO_INIT=no'
+    run_backup
+    assert_rc 1
+    assert_log "AUTO_INIT=no"
+    [[ ! -e "${T}/local-repo" ]] || fail_check "local repo was created"
+}
+
+test_s3_env_set_a_and_no_credential_leak() {
+    # The s3 target points at a local path (restic ignores the AWS vars
+    # there); what is tested is the env-file handling around it.
+    new_env "${FUNCNAME[0]}"
+    printf 'AWS_ACCESS_KEY_ID=key123\nAWS_SECRET_ACCESS_KEY=secret456\n' > "${T}/etc/s3.env"
+    chmod 600 "${T}/etc/s3.env"
+    cfg 'ENABLED_TARGETS="cloud after"' \
+        "TARGET_CLOUD_TYPE=s3" "TARGET_CLOUD_REPO=${T}/targets/cloud" \
+        "TARGET_CLOUD_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_CLOUD_ENV_FILE=${T}/etc/s3.env" \
+        "TARGET_AFTER_TYPE=url" "TARGET_AFTER_REPO=${T}/targets/after" \
+        "TARGET_AFTER_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup
+    assert_rc 0
+    local copies; copies="$(grep '^copy' "${T}/restic-calls.log")"
+    assert_eq "$(sed -n 1p <<< "${copies}")" "copy AWS=key123" "s3 copy sees un-exported key"
+    assert_eq "$(sed -n 2p <<< "${copies}")" "copy AWS=<unset>" "next target does not inherit key"
+}
+
+test_symlinked_env_file_refused() {
+    new_env "${FUNCNAME[0]}"
+    printf 'AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\n' > "${T}/etc/real.env"; chmod 600 "${T}/etc/real.env"
+    ln -s "${T}/etc/real.env" "${T}/etc/s3.env"
+    cfg 'ENABLED_TARGETS="cloud"' "TARGET_CLOUD_TYPE=s3" "TARGET_CLOUD_REPO=${T}/targets/cloud" \
+        "TARGET_CLOUD_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_CLOUD_ENV_FILE=${T}/etc/s3.env"
+    run_backup
+    assert_rc 1
+    assert_log "is a symlink"
+    [[ ! -e "${T}/targets/cloud" ]] || fail_check "target repo was created"
+}
+
+test_insecure_config_refused() {
+    new_env "${FUNCNAME[0]}"
+    chmod 620 "${T}/etc/backup.env"
+    run_backup
+    assert_rc 1
+    grep -q "group- or other-writable" "${T}/stdout" || fail_check "no permission error"
+    [[ ! -e "${T}/local-repo" ]] || fail_check "backup ran anyway"
+}
+
+test_group_writable_password_refused() {
+    new_env "${FUNCNAME[0]}"
+    chmod 660 "${T}/etc/local.pass"
+    run_backup
+    assert_rc 1
+    assert_mail "FAILED -- backup did not start"
+}
+
+test_exit3_is_warning_and_retention_runs() {
+    new_env "${FUNCNAME[0]}"
+    touch "${T}/force_exit3"
+    run_backup
+    assert_rc 0
+    assert_log "WARNING: snapshot created"
+    assert_log "[local] Retention/prune complete."
+    assert_mail "WARNING (1 of 2 steps)"
+    assert_notify warning
+}
+
+test_mail_on_warning_no() {
+    new_env "${FUNCNAME[0]}"
+    touch "${T}/force_exit3"
+    cfg 'MAIL_ON_WARNING=no'
+    run_backup
+    assert_rc 0
+    assert_no_mail
+    assert_notify warning
+}
+
+test_retention_and_per_target_override() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'KEEP_DAILY=1' 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" \
+        "TARGET_T_REPO=${T}/targets/repo" "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_T_KEEP_DAILY=0"
+    run_backup; run_backup
+    assert_rc 0
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots after keep-daily 1"
+    assert_eq "$(snapshot_count "${T}/targets/repo" "${T}/etc/target.pass")" 2 "target snapshots (retention off)"
+    assert_log "[t] Retention disabled"
+}
+
+test_target_check() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_T_CHECK=yes"
+    run_backup
+    assert_rc 0
+    assert_log "[t] Running repository structure check"
+}
+
+test_validate_ok_creates_nothing() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup --validate
+    assert_rc 0
+    grep -q "Validation OK" "${T}/stdout" || fail_check "no 'Validation OK'"
+    grep -q "will be initialized on the first run" "${T}/stdout" || fail_check "missing-repo note absent"
+    [[ ! -e "${T}/local-repo" && ! -e "${T}/targets/repo" ]] || fail_check "validate created a repo"
+    [[ ! -e "${T}/log/backup.log" ]] || fail_check "validate wrote the log file"
+    assert_no_mail
+}
+
+test_validate_bad_config() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=ftp" "TARGET_T_REPO=x" "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup --validate
+    assert_rc 1
+    grep -q "unknown TYPE 'ftp'" "${T}/stdout" || fail_check "bad type not reported"
+}
+
+test_repo_outside_mountpoint_rejected() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/elsewhere/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_T_MOUNTPOINT=${T}/targets/nas"
+    run_backup
+    assert_rc 1
+    assert_mail "FAILED -- backup did not start"
+    assert_log "is not inside MOUNTPOINT"
+}
+
+test_local_mountpoint_unmounted() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/disk"
+    cfg "LOCAL_MOUNTPOINT=${T}/disk" "LOCAL_REPO=${T}/disk/repo"
+    run_backup
+    assert_rc 1
+    assert_log "LOCAL_MOUNTPOINT ${T}/disk is not mounted"
+    assert_empty_dir "${T}/disk"
+}
+
+test_lock_held() {
+    new_env "${FUNCNAME[0]}"
+    exec 9>"${T}/run/lock"
+    flock -n 9
+    run_backup
+    exec 9>&-
+    assert_rc 1
+    assert_mail "FAILED -- backup did not start"
+    assert_log "already in progress"
+}
+
+test_sigterm_reports_interrupted() {
+    new_env "${FUNCNAME[0]}"
+    touch "${T}/slow_check"
+    PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        setsid "${SCRIPT}" "${T}/etc/backup.env" > "${T}/stdout" 2>&1 < /dev/null &
+    local _ pid pgid
+    for _ in $(seq 1 120); do
+        grep -q '\[check\] Checking' "${T}/log/backup.log" 2>/dev/null && break
+        sleep 0.25
+    done
+    sleep 1
+    pid="$(pgrep -of "${SCRIPT} ${T}/etc/backup.env")"
+    pgid="$(ps -o pgid= -p "${pid}" | tr -d ' ')"
+    kill -TERM -- "-${pgid}"
+    wait 2>/dev/null
+    sleep 1
+    assert_log "received SIGTERM"
+    assert_mail "FAILED -- interrupted (SIGTERM)"
+}
+
+test_invalid_target_name() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="bad-name"'
+    run_backup
+    assert_rc 1
+    assert_log "invalid target name 'bad-name'"
+}
+
+# ---- Runner ---------------------------------------------------------------------------
+echo "restic-backup.sh tests -- $("${REAL_RESTIC}" version)"
+declare -a TESTS=()
+if (( $# > 0 )); then
+    TESTS=("$@")
+else
+    mapfile -t TESTS < <(declare -F | awk '{print $3}' | grep '^test_')
+fi
+
+for t in "${TESTS[@]}"; do
+    CURRENT_OK=1
+    printf '  %-52s ' "${t}"
+    "${t}" > "${WORK}/${t}.trace" 2>&1
+    if (( CURRENT_OK )); then
+        echo "ok"
+        PASS=$((PASS + 1))
+    else
+        echo "FAILED"
+        sed 's/^/    /' "${WORK}/${t}.trace"
+        echo "    --- script output (last 15 lines) ---"
+        tail -n 15 "${T}/stdout" 2>/dev/null | sed 's/^/    /'
+        FAIL=$((FAIL + 1))
+        FAILED_TESTS+=("${t}")
+    fi
+done
+
+echo
+echo "${PASS} passed, ${FAIL} failed"
+(( FAIL == 0 ))
