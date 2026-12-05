@@ -1,15 +1,34 @@
+# /etc/systemd/system/restic-backup.service
 [Unit]
-Description=restic-backup: run restic-backup.sh
+Description=restic-backup: local backup + copies to all targets
 Wants=network-online.target
 After=network-online.target
+# If LOCAL_REPO is on its own disk, order after its mount, e.g.:
+#   After=mnt-backup.mount
+# Do NOT add ConditionPathIsMountPoint= for it: a failed Condition makes
+# systemd skip the unit silently, so the script never gets to notify you
+# that the disk is missing. Set LOCAL_MOUNTPOINT in the config instead.
 
 [Service]
 Type=oneshot
-# Adjust the path if you installed the script elsewhere.
 ExecStart=/usr/local/sbin/restic-backup.sh
-# Uncomment and set if your config lives somewhere other than the
-# script's default (/etc/restic-backup.env):
+# Uncomment if your config is not /etc/restic-backup.env:
 # Environment=RESTIC_BACKUP_CONFIG=/etc/restic-backup.env
 
-# Must run as root to preserve ownership/ACLs on the backup source.
-User=root
+# Persistent restic cache (much faster runs and fewer API calls to S3/B2).
+CacheDirectory=restic
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+
+# The script writes everything to LOG_FILE; keep stdout out of the journal
+# to avoid a duplicate copy, but keep stderr so a crash before logging
+# starts is still visible in `journalctl -u restic-backup`.
+StandardOutput=null
+StandardError=journal
+
+# A hung NFS server would otherwise block forever. On timeout systemd
+# sends SIGTERM and the script reports the run as interrupted.
+TimeoutStartSec=8h
+
+# Be gentle with the rest of the machine.
+Nice=10
+IOSchedulingClass=idle

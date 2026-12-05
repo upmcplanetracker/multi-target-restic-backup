@@ -1,162 +1,199 @@
-Multi-Target Restic Backup Script with Failure Emails
-=====================================================
+Multi-Target Restic Backup
+==========================
 
-A single-file, config-driven [restic](https://restic.net/) backup orchestrator for Linux. Backs up a directory to a local repository, then copies snapshots out to any number of additional targets -- another mounted path (NAS, a second disk, another machine over NFS/CIFS) and/or S3-compatible object storage (Backblaze B2, AWS S3, MinIO, ...).
+A single-file, config-driven [restic](https://restic.net/) backup script for Linux servers. It backs up to a **local** repository, then copies the snapshots to any number of **targets** — a NAS or another machine over NFS/CIFS, a USB disk, Backblaze B2 / S3, or any other restic backend — and tells you exactly what happened.
+
+```
+  /home, /etc, ...  ──backup──▶  local repo  ──copy──▶  NAS (NFS)
+                                     │        ──copy──▶  Backblaze B2 / S3
+                                     │        ──copy──▶  other server, sftp, rest-server, ...
+                                     └── retention + check
+```
 
 Why this exists
 ---------------
 
-Most simple restic wrapper scripts either only handle one destination, or abort entirely the moment any single step fails -- meaning a NAS outage or a temporary credential glitch silently kills your _entire_ backup run, including targets that had nothing to do with the failure.
+Simple restic wrappers tend to have one destination, abort the whole run on the first error, or fail in ways that quietly do damage. This one is built around a few rules:
 
-This script treats every backup target as an independent unit:
+* **Targets are independent.** NAS offline tonight? The local backup and the cloud copy still run. Each step runs in its own subshell, so one target's credentials or errors never leak into another.
+* **It never "fixes" a problem by creating a new repository.** A repo is only initialized when restic itself reports that none exists. A wrong password, an unreachable bucket or a network error is reported as an error.
+* **An unmounted share is never mistaken for a backup destination.** A `path` target with a mount point is refused unless something is really mounted there (optionally of the right filesystem type) — an empty mount-point directory on the local disk, or an idle systemd automount, doesn't count. Dead automounts can be recovered automatically.
+* **Every run reports exactly once:** success, warning or failure — by email, a healthchecks.io-style ping, and/or any command you like (ntfy, Gotify, ...). Being stopped by a timeout or shutdown is reported too.
+* **Adding a target is config, not code.**
 
-*   **One target failing doesn't stop the others.** If your NAS is offline tonight, the local backup, your S3 copy, and anything else you've configured still run.
-*   **You get told when something breaks.** A single summary email lists exactly which step(s) failed, with the relevant log output attached -- not just a generic "backup failed" cron notification.
-*   **Adding a target is config, not code.** New destinations are declared in the `.env` file; the script doesn't need editing.
+### What it is not
+
+It deliberately stays small enough to read before you trust it with your data. It is **not** a general backup manager: one local repo per config, Linux + bash, run as root. If you want multiple profiles, Windows/macOS, or a GUI, look at [resticprofile](https://github.com/creativeprojects/resticprofile), [autorestic](https://github.com/cupcakearmy/autorestic) or [Backrest](https://github.com/garethgeorge/backrest).
 
 Requirements
 ------------
 
-*   Linux with bash (developed/tested on Ubuntu; should work on any modern distro with the tools below)
-*   [restic](https://restic.net/) (`sudo apt install restic` or see restic's own install docs for other distros/methods)
-*   `flock` (part of `util-linux`, present by default on virtually all Linux systems)
-*   Root privileges to run the script (needed to preserve file ownership, ACLs, and extended attributes on the backup source)
-*   _Optional, for failure emails:_ a `mail`\-providing package (e.g. `mailutils` on Debian/Ubuntu) and a working local mail transport agent such as `postfix` configured to relay outbound mail. Setting up mail delivery itself is outside the scope of this script -- there are plenty of good guides for configuring postfix as a relay-only MTA; search for "postfix satellite system" or your distro's mail-server documentation. This script just calls `mail` if `MAIL_TO` is set and the binary exists; if mail isn't configured, it logs a warning and continues normally.
-*   _Optional, for S3-compatible targets:_ an account and bucket with your provider of choice (Backblaze B2, AWS S3, MinIO, etc.) and an access key/secret pair. See restic's own [S3 backend documentation](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html#amazon-s3) and your provider's key-management docs for the specifics -- this script only consumes the resulting credentials, it doesn't walk you through creating them.
-*   S3 bucket name cannot have spaces in them as of now.
+* Linux, bash ≥ 4.4, and `flock`, `findmnt`, `timeout` (util-linux / coreutils — present on any normal distro)
+* **restic ≥ 0.17** (the script relies on restic's exit codes to tell "no repository" from other errors). See [Installing restic](#installing-restic).
+* root (to read every file in the source with ownership/ACLs intact, and to read the secret files)
+* Optional: `mail` + a working MTA for email (e.g. `mailutils` + postfix as a relay); `curl` for `HEALTHCHECK_URL`
+* Optional: systemd (timer, automount recovery); cron works too
 
 Quick start
 -----------
 
-    # 1. Install the script
-    sudo cp restic-backup.sh /usr/local/sbin/restic-backup.sh
-    sudo chmod 750 /usr/local/sbin/restic-backup.sh
-    
-    # 2. Create your config
-    sudo cp .env.example /etc/restic-backup.env
-    sudo chown root:root /etc/restic-backup.env
-    sudo chmod 600 /etc/restic-backup.env
-    sudo nano /etc/restic-backup.env   # edit paths, targets, mail settings
-    
-    # 3. Create a restic repo password (do this for each repo you'll use --
-    #    local, and one per target)
-    openssl rand -base64 32 | sudo tee /etc/restic/local.pass
-    sudo chmod 600 /etc/restic/local.pass
-    
-    # 4. Create an exclude file (can start empty)
-    sudo touch /etc/restic/excludes.txt
-    
-    # 5. Dry-run it
-    sudo /usr/local/sbin/restic-backup.sh
-    
-    # 6. Check the log
-    sudo tail -f /var/log/restic-backup.log
+```bash
+git clone https://github.com/upmcplanetracker/multi-target-restic-backup.git
+cd multi-target-restic-backup
+sudo ./install.sh --time 03:00          # script, config template, systemd units, logrotate
 
-Start with `ENABLED_TARGETS=""` (local-only) in your `.env` to confirm the basics work before adding remote targets one at a time.
+# Local repo password -- and keep a copy OFF this machine (password manager):
+openssl rand -base64 32 | sudo tee /etc/restic/local.pass >/dev/null
+sudo chmod 600 /etc/restic/local.pass
 
-Configuration reference
------------------------
+sudo nano /etc/restic-backup.env        # set BACKUP_SOURCE, LOCAL_REPO, ...; start with ENABLED_TARGETS=""
+sudo restic-backup.sh --validate        # checks config, secrets, mounts, repo access; backs up/creates nothing
+sudo systemctl start restic-backup.service && sudo tail -n 40 /var/log/restic-backup.log
+sudo systemctl enable --now restic-backup.timer
+```
 
-All configuration lives in a single sourced `.env`\-style file. See [`.env.example`](.env.example) for a fully commented template. Summary:
+Then add targets one at a time, running `--validate` after each.
 
-| Variable | Required | Description |
+`install.sh` options: `--time HH:MM`, `--enable` (enable the timer immediately), `--no-systemd`, `--config PATH`. It never overwrites an existing config, so re-running it is how you upgrade the script.
+
+Configuration
+-------------
+
+Everything lives in one file, `/etc/restic-backup.env` by default (or pass a path as the argument, or set `RESTIC_BACKUP_CONFIG`). [`.env.example`](.env.example) documents every setting; [`examples/configs/`](examples/configs/) has a complete four-target example with NFS automounts.
+
+The file is sourced by bash as root, so it is real shell: arrays and `$(hostname)` work. The script refuses to load it — or any password/credentials file — unless it is owned by root, not group/other-writable, and not a symlink.
+
+### Core settings
+
+| Variable | Default | Description |
 |---|---|---|
-| `BACKUP_SOURCE` | yes | Directory to back up |
-| `LOCAL_REPO` | yes | Path to the local restic repository |
-| `LOCAL_TMP` | yes | Scratch directory for restic |
-| `LOCAL_PASSWORD_FILE` | yes | File containing the local repo's password |
-| `EXCLUDE_FILE` | yes | Restic exclude-patterns file |
-| `LOCK_FILE` | no (default `/var/run/restic-backup.lock`) | Prevents overlapping runs |
-| `LOG_FILE` | no (default `/var/log/restic-backup.log`) | Log output path |
-| `KEEP_DAILY` | no (default `7`) | Daily snapshots to retain, per repo |
-| `RESTIC_TAG` | no (default `daily`) | Tag applied to snapshots |
-| `RESTIC_HOST` | no (default: machine hostname) | `--host` value passed to restic |
-| `ENABLED_TARGETS` | no | Space-separated target names to run |
-| `MAIL_TO` | no | Failure-email recipient; leave unset to disable email entirely |
-| `MAIL_SUBJECT_TAG` | no (default `[restic-backup]`) | Email subject prefix |
+| `BACKUP_SOURCE` | *required* | Path, or bash array of paths: `BACKUP_SOURCE=(/home /etc)` |
+| `LOCAL_REPO` | *required* | Local restic repository |
+| `LOCAL_PASSWORD_FILE` | *required* | Its password |
+| `LOCAL_MOUNTPOINT` | — | If set, refuse to run unless it's really mounted (use when the repo is on its own disk) |
+| `LOCAL_TMP` | `/tmp` | restic temp space |
+| `EXCLUDE_FILE` | — | restic exclude patterns |
+| `ONE_FILE_SYSTEM` | `yes` | `--one-file-system` |
+| `BACKUP_EXTRA_ARGS` | — | Array of extra `restic backup` flags |
+| `RESTIC_TAG` / `RESTIC_HOST` | `daily` / hostname | Snapshot tag and host; retention and copies are scoped to these |
+| `KEEP_DAILY` `KEEP_WEEKLY` `KEEP_MONTHLY` `KEEP_YEARLY` | `7` `0` `0` `0` | Retention; `0` = off for that tier, all `0` = never forget/prune |
+| `AUTO_INIT` | `yes` | Create a repo when restic reports none exists. `no` = report instead |
+| `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
+| `CHECK_READ_DATA_SUBSET` | — | e.g. `5%`: also verify that share of the local repo's data each run |
+| `LOG_FILE` / `LOCK_FILE` | `/var/log/restic-backup.log` / `/run/restic-backup.lock` | |
 
 ### Targets
 
-Each name in `ENABLED_TARGETS` needs a matching `TARGET_<NAME>_*` block (name uppercased). Two types are supported:
+`ENABLED_TARGETS="nas offsite"` lists targets in run order; each needs a `TARGET_<NAME>_*` block (name uppercased).
 
-| Variable | Required | Description |
+| Variable | Types | Description |
 |---|---|---|
-| `TARGET_<NAME>_TYPE` | yes | `path` |
-| `TARGET_<NAME>_REPO` | yes | Filesystem path to the target repo |
-| `TARGET_<NAME>_PASSWORD_FILE` | yes | Password file for this repo |
-| `TARGET_<NAME>_MOUNTPOINT` | no | If set, verified mounted (`mountpoint -q`) before use |
+| `TARGET_<NAME>_TYPE` | all | `path`, `s3` or `url` |
+| `TARGET_<NAME>_REPO` | all | Repository (path, `s3:...` URL, `sftp:...`, `rest:...`, ...) |
+| `TARGET_<NAME>_PASSWORD_FILE` | all | Its password (can differ per target) |
+| `TARGET_<NAME>_KEEP_*` | all | Per-target retention override, e.g. keep 12 monthlies offsite only |
+| `TARGET_<NAME>_CHECK` | all | `yes` = `restic check` this target after copying |
+| `TARGET_<NAME>_MOUNTPOINT` | path | Refuse unless really mounted; `REPO` must be inside it |
+| `TARGET_<NAME>_MOUNT_FSTYPE` | path | Also require this type, e.g. `nfs,nfs4` or `cifs` |
+| `TARGET_<NAME>_AUTOMOUNT_RECOVER` | path | `yes` = bring a dead systemd automount back (see below) |
+| `TARGET_<NAME>_ENV_FILE` | s3 (required), url | Credentials file (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` for s3; whatever the backend needs for url). `export` optional. Loaded only for that target. |
 
-**`s3`** -- an S3-compatible object store (Backblaze B2, AWS S3, MinIO, Wasabi, ...).
+New target repositories are created with the local repo's chunker parameters (`--copy-chunker-params`), which keeps `restic copy` deduplication optimal.
 
-| Variable | Required | Description |
+### Notifications
+
+| Variable | Default | Description |
 |---|---|---|
-| `TARGET_<NAME>_TYPE` | yes | `s3` |
-| `TARGET_<NAME>_REPO` | yes | Restic `s3:...` repository URL |
-| `TARGET_<NAME>_PASSWORD_FILE` | yes | Password file for this repo |
-| `TARGET_<NAME>_ENV_FILE` | yes | File exporting `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` |
+| `MAIL_TO` | — | Email recipient (needs `mail`); empty = no email |
+| `MAIL_SUBJECT_TAG` | `[restic-backup <host>]` | Subject prefix |
+| `MAIL_ON_WARNING` / `MAIL_ON_SUCCESS` | `yes` / `no` | Failures are always emailed |
+| `HEALTHCHECK_URL` | — | Pinged at `/start`, on success, and at `/fail` — also catches runs that never happen |
+| `NOTIFY_CMD` | — | Run after every run with `RB_STATUS`, `RB_SUBJECT`, `RB_HOST` set and the report on stdin |
 
-Target names may only contain letters, digits, and underscores (they're used to build variable names internally).
+How a run works
+---------------
 
-### Setting up a mount for a `path` target
+1. **Preflight** — config, permissions, restic version, mounts, lock. Anything wrong here means nothing can run: you're notified and it stops.
+2. **Local backup**, then retention (`forget --prune`) on the local repo.
+3. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` → retention → optional check. A failure skips the rest of *that* target only.
+4. **`restic check`** of the local repo.
+5. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success.
 
-This script checks that a mount is present (if you set `TARGET_<NAME>_MOUNTPOINT`); it doesn't create the mount for you. In brief: add an entry to `/etc/fstab` (or a `systemd.mount` unit) for your NAS share or second disk, mount it, and point `TARGET_<NAME>_REPO` at a directory inside it. See `man fstab`, `man mount`, or your NAS vendor's NFS/CIFS export documentation for the specifics of your setup.
+Exit status: `0` success or warnings only, `1` failure. `--validate` exits `1` if it found problems.
 
-Running on a schedule
----------------------
+### Mount recovery (`AUTOMOUNT_RECOVER=yes`)
 
-Two examples are provided in [`examples/`](examples/):
+Systemd automounts nested under another mount (e.g. NFS shares mounted under `/mnt/data`) are stopped when the parent is unmounted and are **not** restarted when it's mounted again — the share directories then sit there empty, and a naive script would happily create a fresh repository in them. With recovery enabled, the script starts the path's `.automount` unit, triggers it (time-limited, retried), falls back to starting the `.mount` unit, and only proceeds if a real mount of the expected type appears. Works for fstab `x-systemd.automount` entries and hand-written units alike. `install.sh` also adds a drop-in so the service pulls those automounts in before it starts.
 
-*   **cron**: add a line like the following to root's crontab (`sudo crontab -e`):
-    
-        0 3 * * * /usr/local/sbin/restic-backup.sh >/dev/null 2>&1
-    
-*   **systemd timer**: see [`examples/systemd/restic-backup.service`](examples/systemd/restic-backup.service) and [`examples/systemd/restic-backup.timer`](examples/systemd/restic-backup.timer). Install both under `/etc/systemd/system/`, then:
-    
-        sudo systemctl daemon-reload
-        sudo systemctl enable --now restic-backup.timer
-    
+Scheduling
+----------
 
-Log rotation
-------------
+**systemd** (installed by `install.sh`): [`examples/systemd/`](examples/systemd/) has the service, timer, the automount drop-in, and an optional [`hardening.conf`](examples/systemd/restic-backup.service.d/hardening.conf). If you enable sandboxing, read the comments in that file: under `ProtectSystem=strict`, postfix can't queue mail and restic can't write its cache unless the right paths are allowed — and both fail quietly.
 
-The script appends to `LOG_FILE` indefinitely; it doesn't rotate its own logs. Use `logrotate` -- see [`examples/logrotate.conf`](examples/logrotate.conf) for a starting point. Install it at `/etc/logrotate.d/restic-backup` and test with:
+Don't use `ConditionPathIsMountPoint=` for the backup disk: if the condition fails, systemd skips the run silently and you're never told. Set `LOCAL_MOUNTPOINT` instead; the script checks it and notifies you.
 
-    sudo logrotate -d /etc/logrotate.d/restic-backup   # dry run
-    sudo logrotate -f /etc/logrotate.d/restic-backup   # force a rotation
+**cron**: `0 3 * * * /usr/local/sbin/restic-backup.sh >/dev/null 2>&1`
 
-If you see an "insecure permissions" error, the example config already includes the `su root root` fix -- see the comments in that file for why.
+Logs go to `LOG_FILE`; rotate them with logrotate ([`examples/logrotate.conf`](examples/logrotate.conf), installed by `install.sh`).
 
-How failure reporting works
----------------------------
+Restoring & disaster recovery
+-----------------------------
 
-*   If nothing can start at all (missing backup source, restic not installed, config file missing, etc.), you get an email immediately and the script exits.
-*   If the local backup or any individual target fails partway through, the script logs it, **skips retention for that step**, and moves on to the next step regardless.
-*   At the end of the run, if anything failed, you get **one** email listing every failed step by name, a full OK/FAILED summary of every step that ran, and the last 60 lines of the log.
-*   A fully clean run sends no email at all.
+See **[RESTORE.md](RESTORE.md)** — restoring files, and rebuilding a machine from nothing but the offsite copy.
 
-Only the local repository gets an integrity check (`restic check`) by default; remote targets (NAS/S3/etc.) are not independently verified, since doing so for an S3 target means real egress cost and for any target means real added runtime. If you want that, `restic check --read-data-subset=<N>/<M>` against a target repo (via `restic -r <repo> --password-file <file> check --read-data-subset=1/20`, for example) is a reasonable periodic addition -- left out of this script by default so you can opt in deliberately rather than have it silently add cost/time to every run.
+The one thing this script can't do for you: **keep your repository passwords and cloud credentials somewhere other than the machine being backed up.** Without them, every copy is unreadable.
+
+Installing restic
+-----------------
+
+Distribution packages are often older than 0.17 (Ubuntu 24.04 ships 0.16, Debian 12 ships 0.14). Check with `restic version`. To get a current release:
+
+```bash
+# Official static binary (any distro):
+curl -fsSLO https://github.com/restic/restic/releases/download/v0.17.3/restic_0.17.3_linux_amd64.bz2
+bunzip2 restic_0.17.3_linux_amd64.bz2
+sudo install -m 755 restic_0.17.3_linux_amd64 /usr/local/bin/restic
+# Afterwards, upgrade in place with:
+sudo restic self-update
+```
+
+(Pick the latest release from <https://github.com/restic/restic/releases>.)
 
 Security
 --------
 
-The config file and any S3-type target's `TARGET_<NAME>_ENV_FILE` are both `source`d directly -- as root -- since that's the simplest way to support arbitrary config keys and credential exports. To keep that from becoming a root code-execution vector if a permission or symlink mistake ever creeps in, the script refuses to source either kind of file unless it is:
+* The config and every target `ENV_FILE` are executed by bash as root; password files hold the keys to your data. All of them must be regular files (not symlinks), owned by root, and not group/other-writable, or the script refuses to use them. World-readable secrets get a warning.
+* Credentials are loaded only inside the subshell for the target that needs them.
+* `LOCK_FILE` is refused if it's a symlink (it's opened for writing as root).
 
-*   not a symlink,
-*   owned by root (uid 0), and
-*   not writable by group or other.
-
-If a file fails any of these checks, the script exits (for the main config) or fails just that one target (for a target's env file) with a clear message telling you exactly what to `chmod`/`chown`.
-
-`LOCK_FILE` is similarly checked for being a symlink before it's opened -- `exec 200>"$LOCK_FILE"` would otherwise truncate whatever a symlink pointed to, as root. Keep `LOCK_FILE`'s parent directory (default `/var/run`) non-world-writable, which is already the default on any normal Linux install.
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 Troubleshooting
 ---------------
 
-*   **"is group- or other-writable" / "is not owned by root" / "is a symlink"** -- the config-file or credentials-file safety check (see Security section above) rejected the file. Fix with the `chown`/ `chmod` command shown in the error message.
-*   **"insecure permissions" from logrotate** -- see the Log rotation section above.
-*   **B2/S3 target fails with an obscure credential error** -- the script validates that `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` are actually set after sourcing `TARGET_<NAME>_ENV_FILE`; if you're still stuck, confirm the file has no stray quoting issues and that each line starts with `export`.
-*   **Nothing happens / "another backup run is already in progress"** -- check `LOCK_FILE`; a crashed prior run can occasionally leave a stale lock. `flock` releases automatically when the holding process exits, so this is rare, but if you're certain no run is active, the lock file can be safely removed.
-*   **No email arrives on failure** -- confirm `mail -s test you@example.com` works standalone first; if it doesn't, the issue is in your MTA setup, not this script.
+* **Start with `sudo restic-backup.sh --validate`.** It reports every config, permission, mount and repository problem without backing up or creating anything.
+* **"is group- or other-writable" / "not owned by root" / "is a symlink"** — run the `chown`/`chmod` in the message.
+* **"wrong password for ..."** — the password file doesn't match that repository. Nothing was changed.
+* **"refusing to touch ... its mount is not available"** — the share isn't mounted (or isn't the expected `MOUNT_FSTYPE`). Check `findmnt <mountpoint>`; consider `AUTOMOUNT_RECOVER=yes`.
+* **"restic X is too old"** — see [Installing restic](#installing-restic).
+* **No email** — test `echo test | mail -s test you@example.com` on its own first. Under systemd sandboxing, see `hardening.conf`.
+* **"another backup run is already in progress"** — a run is still going (check `systemctl status restic-backup`), or one is hung on an unreachable NFS server; the systemd unit's `TimeoutStartSec` ends those.
+
+Upgrading from v1
+-----------------
+
+v1 configs keep working, with these changes (details in [CHANGELOG.md](CHANGELOG.md)):
+
+* A `path` target whose `TARGET_<NAME>_MOUNTPOINT` isn't mounted now **fails** instead of logging a warning and carrying on — carrying on could create a new repository on the local disk.
+* restic ≥ 0.17 is required.
+* `EXCLUDE_FILE` and `LOCAL_TMP` are now optional; the default lock file is `/run/restic-backup.lock` (same place as `/var/run` on modern systems).
+* Copies and retention are scoped to `RESTIC_HOST` as well as `RESTIC_TAG`.
+* Email subjects include the hostname by default (`MAIL_SUBJECT_TAG`).
+
+Tests
+-----
+
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (22 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, ...). CI runs shellcheck and the tests on the oldest supported restic.
 
 License
 -------

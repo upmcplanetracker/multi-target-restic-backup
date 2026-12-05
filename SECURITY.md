@@ -4,7 +4,8 @@
 
 This is a single-branch personal/homelab project -- there are no
 maintained release lines or LTS versions. Security fixes land on `main`;
-always run the latest version of `restic-backup.sh`.
+always run the latest release of `restic-backup.sh` (see
+[CHANGELOG.md](CHANGELOG.md)).
 
 ## Reporting a Vulnerability
 
@@ -17,8 +18,9 @@ abused), please just open a
 
 Since this project doesn't handle sensitive data beyond what's in your
 own local config (repository passwords, cloud credentials -- all of
-which stay on your machine and are never transmitted anywhere by the
-script itself), public disclosure via a normal issue is fine for
+which stay on your machine; the script only sends run reports, which
+contain log lines but never secrets, to the email address,
+`HEALTHCHECK_URL` or `NOTIFY_CMD` you configure), public disclosure via a normal issue is fine for
 essentially any finding. If you're ever unsure whether something is
 sensitive enough to warrant more caution before posting publicly, use
 your judgment -- a heads-up in the issue that you're being deliberately
@@ -28,8 +30,9 @@ isn't necessary for a project of this scope.
 ## Scope
 
 Relevant: `restic-backup.sh`'s handling of config files, credential
-files, locking, and privilege (it runs as root). Also relevant: the
-example `logrotate.conf` and systemd unit files in `examples/`.
+files, locking, mounts, and privilege (it runs as root), and `install.sh`.
+Also relevant: the example `logrotate.conf` and systemd unit files in
+`examples/`.
 
 Out of scope: vulnerabilities in `restic` itself (report those
 [upstream](https://github.com/restic/restic/security)), your MTA/mail

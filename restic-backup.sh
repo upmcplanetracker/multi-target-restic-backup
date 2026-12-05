@@ -1,131 +1,325 @@
 #!/usr/bin/env bash
+#
+# restic-backup.sh -- config-driven, multi-target restic backup orchestrator.
+#
+# Backs up one or more directories to a LOCAL restic repository, applies
+# retention, then copies the snapshots to any number of additional targets
+# (another mounted path, S3-compatible storage, or any other restic backend)
+# and applies retention there too. Finally checks the local repository.
+#
+# Design rules:
+#   - Every step (local backup, each target, the check) is an independent
+#     module run in a subshell. One step failing never stops the others, and
+#     nothing a module does (sourced credentials, `set +e`) leaks out of it.
+#   - A repository is only ever `restic init`ed when restic itself reports
+#     that it does not exist (exit code 10). A wrong password, a network
+#     error or an unmounted NAS is reported as an error, never "fixed" by
+#     creating a new empty repository.
+#   - A `path` target with a MOUNTPOINT is refused unless something is really
+#     mounted there (optionally of a given filesystem type), so a repository
+#     is never created inside an empty local mount-point directory. Dead
+#     systemd automounts can optionally be recovered.
+#   - Every run ends in exactly one status: success, warning or failure, and
+#     is reported once (email / NOTIFY_CMD / healthcheck ping, as configured).
+#
+# Usage:
+#   restic-backup.sh [CONFIG]              run a backup
+#   restic-backup.sh --validate [CONFIG]   check config, secrets, mounts and
+#                                          repo access without backing up
+#   restic-backup.sh --help | --version
+#
+# CONFIG defaults to $RESTIC_BACKUP_CONFIG, then /etc/restic-backup.env.
+# See .env.example for every setting. Requires bash 4.4+, restic 0.17+.
 
 set -euo pipefail
 
+readonly SCRIPT_VERSION="2.0.0"
+readonly RESTIC_MIN_VERSION="0.17.0"
+
+# Module return codes. Modules run in subshells, so the exit status is the
+# only way they can report back.
+readonly RC_OK=0
+readonly RC_FAIL=1
+readonly RC_WARN=2
+
+# ---- Command line -------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+Usage: restic-backup.sh [--validate] [CONFIG]
+
+  CONFIG        Config file (default: $RESTIC_BACKUP_CONFIG, then
+                /etc/restic-backup.env)
+  --validate    Check config, secret files, mounts and repository access,
+                then exit. Backs nothing up, initializes nothing, sends no
+                notifications (with AUTOMOUNT_RECOVER=yes it may start a
+                target's automount). Exit 0 = all good, 1 = problems found.
+  --help        Show this help
+  --version     Show the script version
+EOF
+}
+
+MODE="backup"
+CONFIG_ARG=""
+while (( $# > 0 )); do
+    case "$1" in
+        --validate) MODE="validate" ;;
+        --help|-h) usage; exit 0 ;;
+        --version) echo "restic-backup.sh ${SCRIPT_VERSION}"; exit 0 ;;
+        -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)
+            if [[ -n "${CONFIG_ARG}" ]]; then
+                echo "ERROR: more than one config file given" >&2
+                exit 2
+            fi
+            CONFIG_ARG="$1"
+            ;;
+    esac
+    shift
+done
+readonly MODE
+
 if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: must run as root (needed to preserve ownership/ACLs on the backup source)" >&2
+    echo "ERROR: must run as root (needed to read secret files and preserve ownership/ACLs)" >&2
     exit 1
 fi
 
+# ---- File safety ---------------------------------------------------------------
+
+# assert_safe_to_source PATH
+# Prints a reason and returns 1 unless PATH is a regular, non-symlink file
+# owned by root and not writable by group/other. Applied to every file this
+# script sources (executes as root) or reads a secret from.
 assert_safe_to_source() {
     local path="$1"
+    local owner_uid perms
 
     if [[ -L "${path}" ]]; then
-        printf 'is a symlink -- refusing to source it (possible tampering)'
+        printf 'is a symlink -- refusing to use it (possible tampering)'
         return 1
     fi
-
     if [[ ! -f "${path}" ]]; then
-        printf 'not a regular file'
+        printf 'is missing or not a regular file'
         return 1
     fi
-
-    local owner_uid
-    owner_uid="$(stat -c '%u' "${path}" 2>/dev/null)" || {
-        printf 'could not stat file'
+    if ! owner_uid="$(stat -c '%u' "${path}" 2>/dev/null)"; then
+        printf 'could not be stat()ed'
         return 1
-    }
+    fi
     if [[ "${owner_uid}" -ne 0 ]]; then
-        printf 'not owned by root (uid %s) -- run: chown root:root %q && chmod 600 %q' "${owner_uid}" "${path}" "${path}"
+        printf 'is not owned by root (uid %s) -- run: chown root:root %q && chmod 600 %q' \
+            "${owner_uid}" "${path}" "${path}"
         return 1
     fi
-
-    local perms
-    perms="$(stat -c '%a' "${path}" 2>/dev/null)" || {
-        printf 'could not stat permissions'
+    if ! perms="$(stat -c '%a' "${path}" 2>/dev/null)"; then
+        printf 'permissions could not be read'
         return 1
-    }
-    local group_bit="${perms: -2:1}"
-    local other_bit="${perms: -1:1}"
-    if (( (group_bit & 2) != 0 || (other_bit & 2) != 0 )); then
+    fi
+    if (( (8#${perms} & 8#022) != 0 )); then
         printf 'is group- or other-writable (mode %s) -- run: chmod 600 %q' "${perms}" "${path}"
         return 1
     fi
-
     return 0
 }
 
-assert_safe_password_file() {
-    local path="$1"
-    local label="$2"
-
-    if ! reason="$(assert_safe_to_source "${path}")"; then
-        fail "${label} password file ${path} ${reason}"
-    fi
+# is_world_readable PATH -- true if "other" has read permission.
+is_world_readable() {
+    local perms
+    perms="$(stat -c '%a' "$1" 2>/dev/null)" || return 1
+    (( (8#${perms} & 8#004) != 0 ))
 }
 
-CONFIG_FILE="${1:-${RESTIC_BACKUP_CONFIG:-/etc/restic-backup.env}}"
+# ---- Load config ---------------------------------------------------------------
+CONFIG_FILE="${CONFIG_ARG:-${RESTIC_BACKUP_CONFIG:-/etc/restic-backup.env}}"
+readonly CONFIG_FILE
 
-if [[ ! -f "${CONFIG_FILE}" ]]; then
+if [[ ! -e "${CONFIG_FILE}" ]]; then
     echo "ERROR: config file not found: ${CONFIG_FILE}" >&2
-    echo "Copy .env.example to ${CONFIG_FILE} (or pass a path as the first argument, or set RESTIC_BACKUP_CONFIG) and edit it." >&2
+    echo "Copy .env.example to ${CONFIG_FILE} (or pass a path, or set RESTIC_BACKUP_CONFIG) and edit it." >&2
     exit 1
 fi
-
 if ! reason="$(assert_safe_to_source "${CONFIG_FILE}")"; then
     echo "ERROR: ${CONFIG_FILE} ${reason}" >&2
     exit 1
 fi
 
+# shellcheck disable=SC1090
 source "${CONFIG_FILE}"
 
+# Required.
 : "${BACKUP_SOURCE:?BACKUP_SOURCE must be set in ${CONFIG_FILE}}"
 : "${LOCAL_REPO:?LOCAL_REPO must be set in ${CONFIG_FILE}}"
 : "${LOCAL_PASSWORD_FILE:?LOCAL_PASSWORD_FILE must be set in ${CONFIG_FILE}}"
-: "${LOCAL_TMP:?LOCAL_TMP must be set in ${CONFIG_FILE}}"
-: "${EXCLUDE_FILE:?EXCLUDE_FILE must be set in ${CONFIG_FILE}}"
 
-readonly BACKUP_SOURCE
-readonly LOCAL_REPO
-readonly LOCAL_PASSWORD_FILE
-readonly LOCAL_TMP
-readonly EXCLUDE_FILE
-readonly LOCK_FILE="${LOCK_FILE:-/var/run/restic-backup.lock}"
+# BACKUP_SOURCE / BACKUP_EXTRA_ARGS may be plain variables or bash arrays;
+# "${X[@]}" yields the right thing for both.
+declare -a SOURCES=("${BACKUP_SOURCE[@]}")
+declare -a EXTRA_BACKUP_ARGS=()
+if [[ -n "${BACKUP_EXTRA_ARGS+set}" ]]; then
+    EXTRA_BACKUP_ARGS=("${BACKUP_EXTRA_ARGS[@]}")
+fi
+readonly SOURCES EXTRA_BACKUP_ARGS
+
+readonly LOCAL_REPO LOCAL_PASSWORD_FILE
+readonly LOCAL_TMP="${LOCAL_TMP:-}"
+readonly LOCAL_MOUNTPOINT="${LOCAL_MOUNTPOINT:-}"
+readonly EXCLUDE_FILE="${EXCLUDE_FILE:-}"
+readonly ONE_FILE_SYSTEM="${ONE_FILE_SYSTEM:-yes}"
+readonly LOCK_FILE="${LOCK_FILE:-/run/restic-backup.lock}"
 readonly LOG_FILE="${LOG_FILE:-/var/log/restic-backup.log}"
-readonly KEEP_DAILY="${KEEP_DAILY:-7}"
 readonly RESTIC_TAG="${RESTIC_TAG:-daily}"
 readonly RESTIC_HOST="${RESTIC_HOST:-$(hostname)}"
-readonly RESTIC_BIN="$(command -v restic || echo /usr/bin/restic)"
-
+readonly KEEP_DAILY="${KEEP_DAILY:-7}"
+readonly KEEP_WEEKLY="${KEEP_WEEKLY:-0}"
+readonly KEEP_MONTHLY="${KEEP_MONTHLY:-0}"
+readonly KEEP_YEARLY="${KEEP_YEARLY:-0}"
+readonly AUTO_INIT="${AUTO_INIT:-yes}"
+readonly RETRY_LOCK="${RETRY_LOCK:-10m}"
+readonly CHECK_READ_DATA_SUBSET="${CHECK_READ_DATA_SUBSET:-}"
 readonly ENABLED_TARGETS="${ENABLED_TARGETS:-}"
 
+readonly MOUNT_RECOVER_ATTEMPTS="${MOUNT_RECOVER_ATTEMPTS:-3}"
+readonly MOUNT_TRIGGER_TIMEOUT="${MOUNT_TRIGGER_TIMEOUT:-30}"
+readonly MOUNT_RETRY_DELAY="${MOUNT_RETRY_DELAY:-5}"
+readonly MOUNT_FALLBACK_TIMEOUT="${MOUNT_FALLBACK_TIMEOUT:-60}"
+readonly TIMEOUT_KILL_AFTER=10
+
 readonly MAIL_TO="${MAIL_TO:-}"
-readonly MAIL_SUBJECT_TAG="${MAIL_SUBJECT_TAG:-[restic-backup]}"
-readonly MAIL_BIN="$(command -v mail || echo /usr/bin/mail)"
+readonly MAIL_SUBJECT_TAG="${MAIL_SUBJECT_TAG:-[restic-backup $(hostname)]}"
+readonly MAIL_ON_WARNING="${MAIL_ON_WARNING:-yes}"
+readonly MAIL_ON_SUCCESS="${MAIL_ON_SUCCESS:-no}"
+readonly NOTIFY_CMD="${NOTIFY_CMD:-}"
+readonly HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
+
+RESTIC_BIN="${RESTIC_BIN:-$(command -v restic || echo /usr/bin/restic)}"
+MAIL_BIN="$(command -v mail || echo /usr/bin/mail)"
+readonly RESTIC_BIN MAIL_BIN
+
+# Retry-lock flag shared by every repo-mutating restic command.
+declare -a RETRY_LOCK_ARGS=()
+if [[ -n "${RETRY_LOCK}" ]]; then
+    RETRY_LOCK_ARGS=(--retry-lock "${RETRY_LOCK}")
+fi
+readonly RETRY_LOCK_ARGS
 
 export RESTIC_REPOSITORY="${LOCAL_REPO}"
 export RESTIC_PASSWORD_FILE="${LOCAL_PASSWORD_FILE}"
-export TMPDIR="${LOCAL_TMP}"
 
+# ---- State -------------------------------------------------------------------
 declare -a FAILURES=()
+declare -a WARNINGS=()
 declare -a MODULE_SUMMARY=()
+declare -a TARGETS=()
 
+# ---- Logging & notification ----------------------------------------------------
+
+# log MESSAGE -- timestamped, to stdout and (in backup mode) LOG_FILE.
+# `|| true`: a logging failure (disk full, unwritable log) must never be
+# what aborts the script before the real problem gets reported.
 log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "${LOG_FILE}" || true
+    local line
+    line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    if [[ "${MODE}" == "validate" ]]; then
+        printf '%s\n' "${line}"
+    else
+        printf '%s\n' "${line}" | tee -a "${LOG_FILE}" || true
+    fi
 }
 
-send_email() (
+# run_logged CMD... -- run CMD with stdout+stderr appended to the log;
+# returns CMD's own exit status (not tee's).
+run_logged() {
+    if [[ "${MODE}" == "validate" ]]; then
+        "$@" 2>&1
+        return
+    fi
+    "$@" 2>&1 | tee -a "${LOG_FILE}"
+    return "${PIPESTATUS[0]}"
+}
+
+# log_tail N -- last N log lines for notification bodies.
+log_tail() {
+    tail -n "$1" "${LOG_FILE}" 2>/dev/null || echo '(log unavailable)'
+}
+
+# send_email SUBJECT BODY -- best effort, never fatal. printf '%s' (not
+# echo -e) so nothing in the body is interpreted as an escape sequence.
+send_email() {
     local subject="$1"
     local body="$2"
 
     if [[ -z "${MAIL_TO}" ]]; then
-        log "WARNING: MAIL_TO not configured -- skipping email notification (subject: ${subject})"
         return 0
     fi
-
     if [[ ! -x "${MAIL_BIN}" ]]; then
-        log "WARNING: 'mail' binary not found -- skipping email notification (subject: ${subject}). See README.md for mail setup."
+        log "WARNING: 'mail' binary not found -- skipping email (subject: ${subject})"
+        return 0
+    fi
+    if ! printf '%s\n' "${body}" | "${MAIL_BIN}" -s "${MAIL_SUBJECT_TAG} ${subject}" "${MAIL_TO}"; then
+        log "WARNING: failed to send email (subject: ${subject})"
+    fi
+}
+
+# healthcheck_ping SUFFIX [BODY] -- healthchecks.io-style ping. SUFFIX is
+# "/start", "" (success) or "/fail". Best effort, never fatal.
+healthcheck_ping() {
+    local suffix="$1"
+    local body="${2:-}"
+
+    if [[ -z "${HEALTHCHECK_URL}" || "${MODE}" == "validate" ]]; then
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        log "WARNING: HEALTHCHECK_URL set but curl is not installed -- skipping ping"
+        return 0
+    fi
+    if ! printf '%s' "${body:0:100000}" | curl -fsS -m 10 --retry 3 -o /dev/null \
+        --data-binary @- "${HEALTHCHECK_URL%/}${suffix}" 2>/dev/null; then
+        log "WARNING: healthcheck ping failed (${HEALTHCHECK_URL%/}${suffix})"
+    fi
+}
+
+# notify STATUS SUBJECT BODY
+# STATUS is success | warning | failure. Emails according to the MAIL_ON_*
+# settings (failures always), pings HEALTHCHECK_URL, and runs NOTIFY_CMD
+# with RB_STATUS / RB_SUBJECT / RB_HOST in its environment and BODY on stdin.
+notify() {
+    local status="$1"
+    local subject="$2"
+    local body="$3"
+
+    if [[ "${MODE}" == "validate" ]]; then
         return 0
     fi
 
-    if ! printf '%s\n' "${body}" | "${MAIL_BIN}" -s "${MAIL_SUBJECT_TAG} ${subject}" "${MAIL_TO}"; then
-        log "WARNING: failed to send notification email (subject: ${subject})"
+    if [[ "${status}" == "failure" ]] \
+        || [[ "${status}" == "warning" && "${MAIL_ON_WARNING}" == "yes" ]] \
+        || [[ "${status}" == "success" && "${MAIL_ON_SUCCESS}" == "yes" ]]; then
+        send_email "${subject}" "${body}"
     fi
-)
 
+    if [[ "${status}" == "failure" ]]; then
+        healthcheck_ping "/fail" "${body}"
+    else
+        healthcheck_ping "" "${body}"
+    fi
+
+    if [[ -n "${NOTIFY_CMD}" ]]; then
+        if ! printf '%s\n' "${body}" | RB_STATUS="${status}" RB_SUBJECT="${subject}" \
+            RB_HOST="$(hostname)" bash -c "${NOTIFY_CMD}"; then
+            log "WARNING: NOTIFY_CMD exited non-zero"
+        fi
+    fi
+    return 0
+}
+
+# fail MESSAGE -- preflight only (no module has run yet): report and exit.
+# Never call this from inside a module.
 fail() {
     local msg="$1"
     log "ERROR: ${msg}"
+    if [[ "${MODE}" == "validate" ]]; then
+        exit 1
+    fi
     local body
     body="$(cat <<EOF
 restic-backup.sh on $(hostname) could not start.
@@ -135,302 +329,716 @@ Reason: ${msg}
 Time: $(date '+%Y-%m-%d %H:%M:%S')
 
 --- last 30 log lines ---
-$(tail -n 30 "${LOG_FILE}" 2>/dev/null || echo '(no log yet)')
+$(log_tail 30)
 EOF
 )"
-    send_email "FAILED -- backup did not start" "${body}"
+    notify failure "FAILED -- backup did not start" "${body}"
     exit 1
 }
 
-on_unexpected_error() (
+# Backstop for unexpected errors in top-level (non-module) code. Modules
+# are subshells invoked as `module || rc=$?`, so this never fires for them.
+# shellcheck disable=SC2317  # invoked via trap
+on_unexpected_error() {
     local line="$1"
     local cmd="$2"
     log "ERROR: unexpected failure at line ${line}: '${cmd}'"
     local body
     body="$(cat <<EOF
-restic-backup.sh on $(hostname) hit an unexpected error outside the normal per-target modules.
+restic-backup.sh on $(hostname) hit an unexpected error outside the per-target modules.
 
 Line: ${line}
 Command: ${cmd}
 Time: $(date '+%Y-%m-%d %H:%M:%S')
 
 --- last 40 log lines ---
-$(tail -n 40 "${LOG_FILE}" 2>/dev/null || echo '(no log yet)')
+$(log_tail 40)
 EOF
 )"
-    send_email "FAILED -- unexpected error" "${body}"
+    notify failure "FAILED -- unexpected error" "${body}"
+}
+trap 'on_unexpected_error "${LINENO}" "${BASH_COMMAND}"' ERR
+
+# on_signal SIGNAME EXITCODE -- systemd stop/TimeoutStartSec, shutdown, or
+# Ctrl-C. systemd signals the whole cgroup, so the running restic exits and
+# bash then runs this trap.
+# shellcheck disable=SC2317  # invoked via trap
+on_signal() {
+    local sig="$1"
+    local code="$2"
+    trap - TERM INT HUP
+    log "ERROR: received SIG${sig} -- backup interrupted"
+    local done_text body
+    done_text="$(printf '  %s\n' "${MODULE_SUMMARY[@]:-(no step had finished yet)}")"
+    body="$(cat <<EOF
+restic-backup.sh on $(hostname) was interrupted by SIG${sig} before it finished.
+
+Steps finished before the interruption:
+${done_text}
+
+Time: $(date '+%Y-%m-%d %H:%M:%S')
+
+--- last 40 log lines ---
+$(log_tail 40)
+EOF
+)"
+    notify failure "FAILED -- interrupted (SIG${sig})" "${body}"
+    exit "${code}"
+}
+trap 'on_signal TERM 143' TERM
+trap 'on_signal INT 130' INT
+trap 'on_signal HUP 129' HUP
+
+# ---- Generic helpers -----------------------------------------------------------
+
+# version_ge HAVE MIN -- true if version HAVE >= MIN.
+version_ge() {
+    printf '%s\n%s\n' "$2" "$1" | sort -V -C
+}
+
+# is_uint VALUE -- non-negative integer.
+is_uint() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+# is_yes_no VALUE
+is_yes_no() {
+    [[ "$1" == "yes" || "$1" == "no" ]]
+}
+
+# path_within CHILD PARENT -- true if CHILD is PARENT or inside it.
+path_within() {
+    local child="${1%/}/"
+    local parent="${2%/}/"
+    [[ "${child}" == "${parent}"* ]]
+}
+
+# target_var NAME KEY [DEFAULT] -- value of TARGET_<NAME>_<KEY>.
+target_var() {
+    local var="TARGET_${1^^}_${2}"
+    printf '%s' "${!var:-${3:-}}"
+}
+
+# check_secret_file LABEL PATH -- module-safe: log + return 1 if PATH is
+# unsafe. World-readable secrets are warned about but still used.
+check_secret_file() {
+    local label="$1"
+    local path="$2"
+    local reason
+
+    if ! reason="$(assert_safe_to_source "${path}")"; then
+        log "[${label}] ERROR: ${path} ${reason}"
+        return 1
+    fi
+    if is_world_readable "${path}"; then
+        log "[${label}] WARNING: ${path} is world-readable -- run: chmod 600 ${path}"
+    fi
+    return 0
+}
+
+# source_env_file LABEL PATH -- safety-check then source PATH with
+# `set -a`, so plain NAME=value lines are exported to restic as well as
+# `export NAME=value` ones. Call only inside a module subshell.
+source_env_file() {
+    local label="$1"
+    local path="$2"
+
+    if ! check_secret_file "${label}" "${path}"; then
+        return 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    if ! source "${path}"; then
+        set +a
+        log "[${label}] ERROR: failed to source ${path}"
+        return 1
+    fi
+    set +a
+    return 0
+}
+
+# retention_args DAILY WEEKLY MONTHLY YEARLY -- prints the --keep-* flags
+# (NUL-separated) for every non-zero value; prints nothing if all are 0.
+retention_args() {
+    local -a names=(daily weekly monthly yearly)
+    local -a values=("$@")
+    local i
+    for i in "${!names[@]}"; do
+        if (( values[i] > 0 )); then
+            printf '%s\0%s\0' "--keep-${names[i]}" "${values[i]}"
+        fi
+    done
+}
+
+# apply_retention LABEL REPO PASSWORD_FILE DAILY WEEKLY MONTHLY YEARLY
+apply_retention() {
+    local label="$1"
+    local repo="$2"
+    local password_file="$3"
+    shift 3
+    local -a keep_args=()
+    mapfile -d '' keep_args < <(retention_args "$@")
+
+    if (( ${#keep_args[@]} == 0 )); then
+        log "[${label}] Retention disabled (all KEEP_* are 0) -- skipping forget/prune"
+        return 0
+    fi
+    log "[${label}] Applying retention (${keep_args[*]}) ..."
+    if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+        "${RETRY_LOCK_ARGS[@]}" forget \
+        --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" \
+        "${keep_args[@]}" --prune; then
+        log "[${label}] ERROR: retention/prune failed"
+        return 1
+    fi
+    log "[${label}] Retention/prune complete."
+    return 0
+}
+
+# ensure_repo LABEL REPO PASSWORD_FILE [copy-chunker]
+# Probes REPO with `restic cat config`:
+#   exit 0  -> exists, fine
+#   exit 10 -> no repository: init it if AUTO_INIT=yes (in validate mode:
+#              report only); "copy-chunker" makes a new target repo share
+#              the local repo's chunker parameters (best dedup for copy)
+#   exit 12 -> wrong password
+#   other   -> unreachable / permission / lock: report restic's message
+# Never initializes on anything but exit 10.
+ensure_repo() {
+    local label="$1"
+    local repo="$2"
+    local password_file="$3"
+    local chunker_mode="${4:-}"
+    local probe_out probe_rc
+    local -a init_extra=()
+
+    probe_out="$("${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" cat config 2>&1 >/dev/null)"
+    probe_rc=$?
+
+    case "${probe_rc}" in
+        0)
+            [[ "${MODE}" == "validate" ]] && log "[${label}] OK: repository ${repo} opens"
+            return 0
+            ;;
+        10)
+            if [[ "${MODE}" == "validate" ]]; then
+                if [[ "${AUTO_INIT}" == "yes" ]]; then
+                    log "[${label}] NOTE: no repository at ${repo} yet -- it will be initialized on the first run"
+                    return 0
+                fi
+                log "[${label}] ERROR: no repository at ${repo} and AUTO_INIT=no"
+                return 1
+            fi
+            if [[ "${AUTO_INIT}" != "yes" ]]; then
+                log "[${label}] ERROR: no repository at ${repo} and AUTO_INIT=no -- initialize it manually"
+                return 1
+            fi
+            log "[${label}] No repository at ${repo} -- initializing"
+            if [[ "${chunker_mode}" == "copy-chunker" ]]; then
+                init_extra=(--from-repo "${LOCAL_REPO}"
+                            --from-password-file "${LOCAL_PASSWORD_FILE}"
+                            --copy-chunker-params)
+            fi
+            if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+                init "${init_extra[@]}"; then
+                log "[${label}] ERROR: repository init failed"
+                return 1
+            fi
+            return 0
+            ;;
+        12)
+            log "[${label}] ERROR: wrong password for ${repo} (password file: ${password_file})"
+            return 1
+            ;;
+        *)
+            log "[${label}] ERROR: cannot open repository ${repo} (restic exit ${probe_rc}): ${probe_out}"
+            return 1
+            ;;
+    esac
+}
+
+# ---- Mount verification --------------------------------------------------------
+
+# is_real_mount PATH [FSTYPES] -- true if something other than an autofs
+# trigger is mounted exactly at PATH (and, if FSTYPES is given as e.g.
+# "nfs,nfs4", is one of those types). `mountpoint -q` cannot tell an idle
+# systemd automount (autofs) from a real mount; this can.
+is_real_mount() {
+    local path="$1"
+    local fstypes="${2:-}"
+    local fstype
+
+    while read -r fstype; do
+        [[ "${fstype}" == "autofs" ]] && continue
+        if [[ -z "${fstypes}" || ",${fstypes}," == *",${fstype},"* ]]; then
+            return 0
+        fi
+    done < <(findmnt -n -o FSTYPE --mountpoint "${path}" 2>/dev/null)
+    return 1
+}
+
+# ensure_mount LABEL PATH FSTYPES RECOVER
+# Returns 0 only if PATH is a real mount (of FSTYPES, if given). With
+# RECOVER=yes and systemd present, a dead mount is recovered first:
+#   1. start the path's .automount unit (automounts are not restarted when a
+#      parent mount is stopped and started again),
+#   2. trigger it by listing the directory (timeout-guarded, retried),
+#   3. fall back to starting the .mount unit directly (timeout-guarded).
+# Callers must treat 1 as "do not touch the repository".
+ensure_mount() {
+    local label="$1"
+    local path="$2"
+    local fstypes="$3"
+    local recover="$4"
+    local automount_unit mount_unit attempt
+
+    if is_real_mount "${path}" "${fstypes}"; then
+        log "[${label}] ${path} is mounted${fstypes:+ (${fstypes})}"
+        return 0
+    fi
+
+    if [[ "${recover}" != "yes" ]]; then
+        log "[${label}] ERROR: ${path} is not mounted${fstypes:+ as ${fstypes}} (AUTOMOUNT_RECOVER is off)"
+        return 1
+    fi
+    if ! command -v systemctl >/dev/null 2>&1 || ! command -v systemd-escape >/dev/null 2>&1; then
+        log "[${label}] ERROR: ${path} is not mounted and systemd tools for recovery are missing"
+        return 1
+    fi
+
+    automount_unit="$(systemd-escape --path --suffix=automount "${path}")"
+    mount_unit="$(systemd-escape --path --suffix=mount "${path}")"
+    log "[${label}] ${path} is not mounted -- starting ${automount_unit}"
+
+    if ! run_logged systemctl start "${automount_unit}"; then
+        log "[${label}] WARNING: could not start ${automount_unit} (will try a direct mount)"
+    fi
+
+    for ((attempt = 1; attempt <= MOUNT_RECOVER_ATTEMPTS; attempt++)); do
+        log "[${label}] triggering mount (attempt ${attempt}/${MOUNT_RECOVER_ATTEMPTS})"
+        timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A "${path}" >/dev/null 2>&1 || true
+        if is_real_mount "${path}" "${fstypes}"; then
+            log "[${label}] ${path} mounted via automount"
+            return 0
+        fi
+        if (( attempt < MOUNT_RECOVER_ATTEMPTS )); then
+            sleep "${MOUNT_RETRY_DELAY}"
+        fi
+    done
+
+    log "[${label}] automount did not produce a mount -- starting ${mount_unit} directly"
+    if run_logged timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_FALLBACK_TIMEOUT}" \
+        systemctl start "${mount_unit}" && is_real_mount "${path}" "${fstypes}"; then
+        log "[${label}] ${path} mounted via ${mount_unit}"
+        return 0
+    fi
+
+    log "[${label}] ERROR: ${path} could not be mounted${fstypes:+ as ${fstypes}}"
+    return 1
+}
+
+# ---- Preflight -----------------------------------------------------------------
+
+# validate_target_config NAME -- static config checks for one target.
+# Prints problems via log; returns 1 if any.
+validate_target_config() {
+    local name="$1"
+    local ok=0
+    local type repo password_file key value
+
+    type="$(target_var "${name}" TYPE)"
+    repo="$(target_var "${name}" REPO)"
+    password_file="$(target_var "${name}" PASSWORD_FILE)"
+
+    if [[ -z "${type}" || -z "${repo}" || -z "${password_file}" ]]; then
+        log "ERROR: target '${name}': TARGET_${name^^}_TYPE, _REPO and _PASSWORD_FILE must all be set"
+        ok=1
+    fi
+    case "${type}" in
+        path|url|"") ;;
+        s3)
+            if [[ -z "$(target_var "${name}" ENV_FILE)" ]]; then
+                log "ERROR: target '${name}': TARGET_${name^^}_ENV_FILE is required for type s3"
+                ok=1
+            fi
+            ;;
+        *)
+            log "ERROR: target '${name}': unknown TYPE '${type}' (expected path, s3 or url)"
+            ok=1
+            ;;
+    esac
+    if [[ "${type}" == "path" ]]; then
+        local mountpoint
+        mountpoint="$(target_var "${name}" MOUNTPOINT)"
+        if [[ -n "${mountpoint}" ]] && ! path_within "${repo}" "${mountpoint}"; then
+            log "ERROR: target '${name}': REPO ${repo} is not inside MOUNTPOINT ${mountpoint}"
+            ok=1
+        fi
+    fi
+    for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY; do
+        value="$(target_var "${name}" "${key}")"
+        if [[ -n "${value}" ]] && ! is_uint "${value}"; then
+            log "ERROR: target '${name}': TARGET_${name^^}_${key} must be a non-negative integer, got '${value}'"
+            ok=1
+        fi
+    done
+    for key in AUTOMOUNT_RECOVER CHECK; do
+        value="$(target_var "${name}" "${key}")"
+        if [[ -n "${value}" ]] && ! is_yes_no "${value}"; then
+            log "ERROR: target '${name}': TARGET_${name^^}_${key} must be yes or no, got '${value}'"
+            ok=1
+        fi
+    done
+    return "${ok}"
+}
+
+preflight() {
+    local src key value name reason restic_version
+    local config_ok=0
+
+    if [[ ! -x "${RESTIC_BIN}" ]]; then
+        fail "restic binary not found (${RESTIC_BIN}) -- see README.md"
+    fi
+    restic_version="$("${RESTIC_BIN}" version 2>/dev/null | awk '{print $2}')" || restic_version=""
+    if [[ -z "${restic_version}" ]] || ! version_ge "${restic_version}" "${RESTIC_MIN_VERSION}"; then
+        fail "restic ${restic_version:-(unknown version)} is too old -- need >= ${RESTIC_MIN_VERSION} (see README.md)"
+    fi
+    for key in findmnt flock timeout; do
+        if ! command -v "${key}" >/dev/null 2>&1; then
+            fail "required tool not found in PATH: ${key}"
+        fi
+    done
+
+    # Numeric / yes-no settings.
+    for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY \
+               MOUNT_RECOVER_ATTEMPTS MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT; do
+        if ! is_uint "${!key}"; then
+            fail "${key} must be a non-negative integer, got '${!key}'"
+        fi
+    done
+    for key in ONE_FILE_SYSTEM AUTO_INIT MAIL_ON_WARNING MAIL_ON_SUCCESS; do
+        if ! is_yes_no "${!key}"; then
+            fail "${key} must be yes or no, got '${!key}'"
+        fi
+    done
+
+    # Targets: names, duplicates, per-target config.
+    read -r -a TARGETS <<< "${ENABLED_TARGETS}"
+    local -A seen=()
+    for name in "${TARGETS[@]}"; do
+        if [[ ! "${name}" =~ ^[A-Za-z0-9_]+$ ]]; then
+            fail "invalid target name '${name}' in ENABLED_TARGETS (letters, digits, underscores only)"
+        fi
+        if [[ -n "${seen[${name^^}]:-}" ]]; then
+            fail "target '${name}' is listed twice in ENABLED_TARGETS"
+        fi
+        seen[${name^^}]=1
+        validate_target_config "${name}" || config_ok=1
+    done
+    if (( config_ok != 0 )); then
+        fail "invalid target configuration in ${CONFIG_FILE} (see errors above)"
+    fi
+
+    # Local repository.
+    if [[ -n "${LOCAL_MOUNTPOINT}" ]]; then
+        if ! is_real_mount "${LOCAL_MOUNTPOINT}"; then
+            fail "LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT} is not mounted -- refusing to back up into an unmounted mount point"
+        fi
+        if ! path_within "${LOCAL_REPO}" "${LOCAL_MOUNTPOINT}"; then
+            fail "LOCAL_REPO ${LOCAL_REPO} is not inside LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT}"
+        fi
+    fi
+    if ! reason="$(assert_safe_to_source "${LOCAL_PASSWORD_FILE}")"; then
+        fail "local password file ${LOCAL_PASSWORD_FILE} ${reason}"
+    fi
+    if is_world_readable "${LOCAL_PASSWORD_FILE}"; then
+        log "WARNING: ${LOCAL_PASSWORD_FILE} is world-readable -- run: chmod 600 ${LOCAL_PASSWORD_FILE}"
+    fi
+
+    # Sources.
+    if (( ${#SOURCES[@]} == 0 )); then
+        fail "BACKUP_SOURCE is empty"
+    fi
+    for src in "${SOURCES[@]}"; do
+        if [[ ! -e "${src}" ]]; then
+            fail "backup source ${src} does not exist"
+        fi
+        if path_within "${LOCAL_REPO}" "${src}"; then
+            log "WARNING: LOCAL_REPO (${LOCAL_REPO}) is inside backup source ${src} -- add it to your exclude file or the repo will back itself up"
+        fi
+    done
+    if [[ -n "${EXCLUDE_FILE}" && ! -f "${EXCLUDE_FILE}" ]]; then
+        fail "EXCLUDE_FILE ${EXCLUDE_FILE} does not exist (unset it to use no excludes)"
+    fi
+
+    # Mail sanity (warn only).
+    if [[ -n "${MAIL_TO}" && ! -x "${MAIL_BIN}" ]]; then
+        log "WARNING: MAIL_TO is set but no 'mail' command was found -- emails will not be sent"
+    fi
+}
+
+# ==============================================================================
+# Modules -- each runs in a subshell and returns RC_OK / RC_WARN / RC_FAIL.
+# ==============================================================================
+
+module_local_backup() (
+    set +e
+    log "--- [local] Backing up ${SOURCES[*]} to ${LOCAL_REPO} ---"
+
+    if ! ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}"; then
+        return "${RC_FAIL}"
+    fi
+
+    local -a args=(--tag "${RESTIC_TAG}" --host "${RESTIC_HOST}")
+    [[ "${ONE_FILE_SYSTEM}" == "yes" ]] && args+=(--one-file-system)
+    [[ -n "${EXCLUDE_FILE}" ]] && args+=(--exclude-file "${EXCLUDE_FILE}")
+    args+=("${EXTRA_BACKUP_ARGS[@]}")
+
+    # Exit 3 = snapshot written but some source files could not be read:
+    # a WARNING (retention still runs), not a failed backup.
+    local backup_rc module_rc="${RC_OK}"
+    run_logged "${RESTIC_BIN}" "${RETRY_LOCK_ARGS[@]}" backup "${args[@]}" "${SOURCES[@]}"
+    backup_rc=$?
+    case "${backup_rc}" in
+        0)
+            log "[local] Backup complete."
+            ;;
+        3)
+            log "[local] WARNING: snapshot created, but some source files could not be read (restic exit 3) -- see errors above"
+            module_rc="${RC_WARN}"
+            ;;
+        *)
+            log "[local] ERROR: restic backup failed (exit ${backup_rc})"
+            return "${RC_FAIL}"
+            ;;
+    esac
+
+    if ! apply_retention "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" \
+        "${KEEP_DAILY}" "${KEEP_WEEKLY}" "${KEEP_MONTHLY}" "${KEEP_YEARLY}"; then
+        return "${RC_FAIL}"
+    fi
+    return "${module_rc}"
 )
-trap 'on_unexpected_error "${LINENO}" "${BASH_COMMAND}"; true' ERR
 
-if [[ ! -x "${RESTIC_BIN}" ]]; then
-    fail "restic binary not found. Install it first -- see README.md"
+# module_target NAME -- copy snapshots to one target and apply retention
+# (or, in validate mode, only check that the target is usable).
+module_target() (
+    set +e
+    local name="$1"
+    local type repo password_file env_file mountpoint fstypes recover check
+
+    type="$(target_var "${name}" TYPE)"
+    repo="$(target_var "${name}" REPO)"
+    password_file="$(target_var "${name}" PASSWORD_FILE)"
+    env_file="$(target_var "${name}" ENV_FILE)"
+    mountpoint="$(target_var "${name}" MOUNTPOINT)"
+    fstypes="$(target_var "${name}" MOUNT_FSTYPE)"
+    recover="$(target_var "${name}" AUTOMOUNT_RECOVER no)"
+    check="$(target_var "${name}" CHECK no)"
+
+    log "--- [${name}] Target '${name}' (type ${type}): ${repo} ---"
+
+    if ! check_secret_file "${name}" "${password_file}"; then
+        return "${RC_FAIL}"
+    fi
+
+    case "${type}" in
+        path)
+            if [[ -n "${mountpoint}" ]] && ! ensure_mount "${name}" "${mountpoint}" "${fstypes}" "${recover}"; then
+                log "[${name}] ERROR: refusing to touch ${repo} -- its mount is not available"
+                return "${RC_FAIL}"
+            fi
+            ;;
+        s3)
+            if ! source_env_file "${name}" "${env_file}"; then
+                return "${RC_FAIL}"
+            fi
+            if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+                log "[${name}] ERROR: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY not set after sourcing ${env_file}"
+                return "${RC_FAIL}"
+            fi
+            ;;
+        url)
+            if [[ -n "${env_file}" ]] && ! source_env_file "${name}" "${env_file}"; then
+                return "${RC_FAIL}"
+            fi
+            ;;
+    esac
+
+    if ! ensure_repo "${name}" "${repo}" "${password_file}" copy-chunker; then
+        return "${RC_FAIL}"
+    fi
+    if [[ "${MODE}" == "validate" ]]; then
+        return "${RC_OK}"
+    fi
+
+    log "[${name}] Copying snapshots ..."
+    if ! run_logged "${RESTIC_BIN}" "${RETRY_LOCK_ARGS[@]}" copy \
+        --from-repo "${LOCAL_REPO}" \
+        --from-password-file "${LOCAL_PASSWORD_FILE}" \
+        -r "${repo}" \
+        --password-file "${password_file}" \
+        --tag "${RESTIC_TAG}" \
+        --host "${RESTIC_HOST}"; then
+        log "[${name}] ERROR: copy failed"
+        return "${RC_FAIL}"
+    fi
+    log "[${name}] Copy complete."
+
+    if ! apply_retention "${name}" "${repo}" "${password_file}" \
+        "$(target_var "${name}" KEEP_DAILY "${KEEP_DAILY}")" \
+        "$(target_var "${name}" KEEP_WEEKLY "${KEEP_WEEKLY}")" \
+        "$(target_var "${name}" KEEP_MONTHLY "${KEEP_MONTHLY}")" \
+        "$(target_var "${name}" KEEP_YEARLY "${KEEP_YEARLY}")"; then
+        return "${RC_FAIL}"
+    fi
+
+    if [[ "${check}" == "yes" ]]; then
+        log "[${name}] Running repository structure check ..."
+        if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" check; then
+            log "[${name}] ERROR: repository check failed"
+            return "${RC_FAIL}"
+        fi
+    fi
+    return "${RC_OK}"
+)
+
+module_local_check() (
+    set +e
+    local -a args=()
+    if [[ -n "${CHECK_READ_DATA_SUBSET}" ]]; then
+        args=(--read-data-subset "${CHECK_READ_DATA_SUBSET}")
+    fi
+    log "--- [check] Checking local repository${CHECK_READ_DATA_SUBSET:+ (reading ${CHECK_READ_DATA_SUBSET} of data)} ---"
+    if ! run_logged "${RESTIC_BIN}" check "${args[@]}"; then
+        log "[check] ERROR: repository check failed"
+        return "${RC_FAIL}"
+    fi
+    return "${RC_OK}"
+)
+
+# record_module LABEL RC -- file a module's outcome.
+record_module() {
+    local label="$1"
+    local rc="$2"
+    case "${rc}" in
+        "${RC_OK}")
+            MODULE_SUMMARY+=("${label}: OK")
+            ;;
+        "${RC_WARN}")
+            MODULE_SUMMARY+=("${label}: WARNING")
+            WARNINGS+=("${label}")
+            ;;
+        *)
+            MODULE_SUMMARY+=("${label}: FAILED")
+            FAILURES+=("${label}")
+            ;;
+    esac
+}
+
+# ==============================================================================
+# Main
+# ==============================================================================
+
+if [[ "${MODE}" == "backup" ]]; then
+    mkdir -p "$(dirname "${LOG_FILE}")"
 fi
 
-if [[ ! -d "${BACKUP_SOURCE}" ]]; then
-    fail "backup source ${BACKUP_SOURCE} does not exist"
+preflight
+
+# ---- Validate mode -------------------------------------------------------------
+if [[ "${MODE}" == "validate" ]]; then
+    log "Config ${CONFIG_FILE}: static checks passed"
+    rc=0; ( set +e; ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" ) || rc=$?
+    record_module "local" "${rc}"
+    for name in "${TARGETS[@]}"; do
+        rc=0; module_target "${name}" || rc=$?
+        record_module "target ${name}" "${rc}"
+    done
+    log "===== Validation summary ====="
+    for line in "${MODULE_SUMMARY[@]}"; do
+        log "  ${line}"
+    done
+    if (( ${#FAILURES[@]} > 0 )); then
+        log "Validation found problems."
+        exit 1
+    fi
+    log "Validation OK."
+    exit 0
 fi
 
-if [[ "${BACKUP_SOURCE}" == "${LOCAL_REPO}"* ]] || [[ "${LOCAL_REPO}" == "${BACKUP_SOURCE}"* ]]; then
-    log "WARNING: BACKUP_SOURCE (${BACKUP_SOURCE}) and LOCAL_REPO (${LOCAL_REPO}) overlap -- this can cause unbounded repository growth. Add the repo path to your exclude file."
+# ---- Backup mode ---------------------------------------------------------------
+if [[ -n "${LOCAL_TMP}" ]]; then
+    mkdir -p "${LOCAL_TMP}"
+    chmod 700 "${LOCAL_TMP}"
+    export TMPDIR="${LOCAL_TMP}"
 fi
-
-if [[ ! -f "${LOCAL_PASSWORD_FILE}" ]]; then
-    fail "local repo password file missing: ${LOCAL_PASSWORD_FILE}"
-fi
-
-if [[ ! -f "${EXCLUDE_FILE}" ]]; then
-    fail "exclude file missing: ${EXCLUDE_FILE}"
-fi
-
-if [[ ! "${KEEP_DAILY}" =~ ^[1-9][0-9]*$ ]]; then
-    fail "KEEP_DAILY must be a positive integer, got: '${KEEP_DAILY}'"
-fi
-
-assert_safe_password_file "${LOCAL_PASSWORD_FILE}" "local"
-
-mkdir -p "$(dirname "${LOG_FILE}")"
-mkdir -p "${LOCAL_REPO}"
-mkdir -p "${LOCAL_TMP}"
-export TMPDIR="${LOCAL_TMP}"
 
 mkdir -p "$(dirname "${LOCK_FILE}")"
 if [[ -L "${LOCK_FILE}" ]]; then
-    fail "${LOCK_FILE} is a symlink -- refusing to open it (possible tampering; this file gets truncated/created as root)"
+    fail "${LOCK_FILE} is a symlink -- refusing to open it (it would be truncated as root)"
 fi
 exec 200>"${LOCK_FILE}"
 if ! flock -n 200; then
     fail "another backup run is already in progress (lock: ${LOCK_FILE})"
 fi
 
-log "===== Starting restic backup ====="
+log "===== Starting restic backup (restic-backup.sh ${SCRIPT_VERSION}, host ${RESTIC_HOST}) ====="
+healthcheck_ping "/start"
 
-module_local_backup() (
-    set +e
-    log "--- [local] Backing up ${BACKUP_SOURCE} to ${LOCAL_REPO} ---"
+# `cmd || rc=$?` keeps a non-zero module status from tripping `set -e`.
+rc=0; module_local_backup || rc=$?
+record_module "local backup" "${rc}"
 
-    if [[ ! -d "${LOCAL_REPO}" ]]; then
-        log "[local] ERROR: repository directory ${LOCAL_REPO} does not exist"
-        return 1
-    fi
-
-    if ! "${RESTIC_BIN}" snapshots >/dev/null 2>&1; then
-        log "[local] Repository not initialized (or unreadable) -- initializing at ${LOCAL_REPO}"
-        if ! "${RESTIC_BIN}" init 2>&1 | tee -a "${LOG_FILE}"; then
-            log "[local] ERROR: repo init failed"
-            return 1
-        fi
-    fi
-
-    local backup_rc
-    "${RESTIC_BIN}" backup "${BACKUP_SOURCE}" \
-        --one-file-system \
-        --exclude-file="${EXCLUDE_FILE}" \
-        --tag "${RESTIC_TAG}" \
-        --host "${RESTIC_HOST}" \
-        2>&1 | tee -a "${LOG_FILE}"
-    backup_rc=${PIPESTATUS[0]}
-
-    if [[ ${backup_rc} -ne 0 ]]; then
-        log "[local] ERROR: restic backup failed (exit ${backup_rc})"
-        return 1
-    fi
-    log "[local] Backup complete."
-
-    log "[local] Applying retention policy (keep last ${KEEP_DAILY} daily snapshots) ..."
-    local forget_rc
-    "${RESTIC_BIN}" forget \
-        --tag "${RESTIC_TAG}" \
-        --host "${RESTIC_HOST}" \
-        --keep-daily "${KEEP_DAILY}" \
-        --prune \
-        2>&1 | tee -a "${LOG_FILE}"
-    forget_rc=${PIPESTATUS[0]}
-
-    if [[ ${forget_rc} -ne 0 ]]; then
-        log "[local] ERROR: retention/prune failed (exit ${forget_rc})"
-        return 1
-    fi
-    log "[local] Retention/prune complete."
-    return 0
-)
-
-module_copy_target() {
-    set +e
-    local name="$1"
-
-    if [[ ! "${name}" =~ ^[A-Za-z0-9_]+$ ]]; then
-        log "[${name}] ERROR: invalid target name -- only letters, digits, and underscores are allowed (used to build TARGET_${name^^}_* variable names)"
-        return 1
-    fi
-
-    local upper
-    upper="$(printf '%s' "${name}" | tr 'a-z' 'A-Z')"
-    local type_var="TARGET_${upper}_TYPE"
-    local repo_var="TARGET_${upper}_REPO"
-    local pass_var="TARGET_${upper}_PASSWORD_FILE"
-    local mount_var="TARGET_${upper}_MOUNTPOINT"
-    local env_var="TARGET_${upper}_ENV_FILE"
-
-    local type="${!type_var:-}"
-    local repo="${!repo_var:-}"
-    local password_file="${!pass_var:-}"
-    local mountpoint="${!mount_var:-}"
-    local env_file="${!env_var:-}"
-
-    log "--- [${name}] Copying snapshots to '${name}' repository (type: ${type:-unset}) ---"
-
-    if [[ -z "${type}" || -z "${repo}" || -z "${password_file}" ]]; then
-        log "[${name}] ERROR: incomplete config -- ${type_var}, ${repo_var}, and ${pass_var} must all be set"
-        return 1
-    fi
-
-    if [[ ! -f "${password_file}" ]]; then
-        log "[${name}] ERROR: password file missing: ${password_file}"
-        return 1
-    fi
-
-    assert_safe_password_file "${password_file}" "${name}"
-
-    case "${type}" in
-        path)
-            if [[ -n "${mountpoint}" ]] && ! { command -v mountpoint >/dev/null 2>&1 && mountpoint -q "${mountpoint}"; }; then
-                log "[${name}] WARNING: mountpoint binary not available or ${mountpoint} not mounted -- proceeding anyway"
-            fi
-            ;;
-        s3)
-            if [[ -z "${env_file}" ]]; then
-                log "[${name}] ERROR: ${env_var} must be set for an s3-type target"
-                return 1
-            fi
-            if [[ ! -f "${env_file}" ]]; then
-                log "[${name}] ERROR: credentials file missing: ${env_file}"
-                return 1
-            fi
-            if ! reason="$(assert_safe_to_source "${env_file}")"; then
-                log "[${name}] ERROR: ${env_file} ${reason}"
-                return 1
-            fi
-            # shellcheck disable=SC1090
-            if ! source "${env_file}"; then
-                log "[${name}] ERROR: failed to source credentials file ${env_file}"
-                return 1
-            fi
-            if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
-                log "[${name}] ERROR: AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY not set after sourcing ${env_file} -- file present but empty or malformed"
-                return 1
-            fi
-            ;;
-        *)
-            log "[${name}] ERROR: unknown ${type_var}='${type}' (expected 'path' or 's3')"
-            return 1
-            ;;
-    esac
-
-    local snap_rc
-    "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" snapshots >/dev/null 2>&1
-    snap_rc=$?
-    if [[ ${snap_rc} -ne 0 ]]; then
-        log "[${name}] Repository not initialized -- initializing at ${repo}"
-        if ! "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" init 2>&1 | tee -a "${LOG_FILE}"; then
-            log "[${name}] ERROR: repo init failed"
-            return 1
-        fi
-    fi
-
-    local copy_rc
-    "${RESTIC_BIN}" copy \
-        --from-repo "${LOCAL_REPO}" \
-        --from-password-file "${LOCAL_PASSWORD_FILE}" \
-        -r "${repo}" \
-        --password-file "${password_file}" \
-        --tag "${RESTIC_TAG}" \
-        2>&1 | tee -a "${LOG_FILE}"
-    copy_rc=${PIPESTATUS[0]}
-
-    if [[ ${copy_rc} -ne 0 ]]; then
-        log "[${name}] ERROR: copy failed (exit ${copy_rc})"
-        return 1
-    fi
-    log "[${name}] Copy complete."
-
-    log "[${name}] Applying retention policy (keep last ${KEEP_DAILY} daily snapshots) ..."
-    local forget_rc
-    "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" forget \
-        --tag "${RESTIC_TAG}" \
-        --host "${RESTIC_HOST}" \
-        --keep-daily "${KEEP_DAILY}" \
-        --prune \
-        2>&1 | tee -a "${LOG_FILE}"
-    forget_rc=${PIPESTATUS[0]}
-
-    if [[ ${forget_rc} -ne 0 ]]; then
-        log "[${name}] ERROR: retention/prune failed (exit ${forget_rc})"
-        return 1
-    fi
-    log "[${name}] Retention/prune complete."
-    return 0
-}
-
-module_integrity_check() (
-    set +e
-    log "--- [check] Running local repository structure check ---"
-    if ! "${RESTIC_BIN}" check 2>&1 | tee -a "${LOG_FILE}"; then
-        log "[check] ERROR: repository check failed"
-        return 1
-    fi
-    return 0
-)
-
-if module_local_backup; then
-    MODULE_SUMMARY+=("local: OK")
-else
-    MODULE_SUMMARY+=("local: FAILED")
-    FAILURES+=("local backup")
-fi
-
-for target in ${ENABLED_TARGETS}; do
-    if module_copy_target "${target}"; then
-        MODULE_SUMMARY+=("${target}: OK")
-    else
-        MODULE_SUMMARY+=("${target}: FAILED")
-        FAILURES+=("${target} copy")
-    fi
+for name in "${TARGETS[@]}"; do
+    rc=0; module_target "${name}" || rc=$?
+    record_module "target ${name}" "${rc}"
 done
 
-if module_integrity_check; then
-    MODULE_SUMMARY+=("local repo integrity check: OK")
-else
-    MODULE_SUMMARY+=("local repo integrity check: FAILED")
-    FAILURES+=("local repository integrity check")
-fi
+rc=0; module_local_check || rc=$?
+record_module "local repository check" "${rc}"
 
-log "===== Module summary ====="
+# ---- Wrap-up --------------------------------------------------------------------
+log "===== Summary ====="
 for line in "${MODULE_SUMMARY[@]}"; do
     log "  ${line}"
 done
 
-if [[ "${#FAILURES[@]}" -gt 0 ]]; then
-    log "===== restic backup finished WITH FAILURES ====="
-    summary_text="$(printf '%s\n' "${MODULE_SUMMARY[@]}")"
-    failed_text="$(printf '  - %s\n' "${FAILURES[@]}")"
-    failure_body="$(cat <<EOF
-restic-backup.sh on $(hostname) completed with ${#FAILURES[@]} failed step(s).
+if (( ${#FAILURES[@]} > 0 )); then
+    status="failure"
+    subject="FAILED (${#FAILURES[@]} of ${#MODULE_SUMMARY[@]} steps)"
+    outcome="completed with ${#FAILURES[@]} failed step(s)"
+    exit_code=1
+elif (( ${#WARNINGS[@]} > 0 )); then
+    status="warning"
+    subject="WARNING (${#WARNINGS[@]} of ${#MODULE_SUMMARY[@]} steps)"
+    outcome="completed with ${#WARNINGS[@]} warning(s) and no failures"
+    exit_code=0
+else
+    status="success"
+    subject="OK (${#MODULE_SUMMARY[@]} steps)"
+    outcome="completed successfully"
+    exit_code=0
+fi
+log "===== restic backup ${outcome} ====="
+
+report_body="$(cat <<EOF
+restic-backup.sh on $(hostname) ${outcome}.
 
 Failed steps:
-${failed_text}
+$(printf '  - %s\n' "${FAILURES[@]:-(none)}")
 
-Full module summary:
-${summary_text}
+Steps with warnings:
+$(printf '  - %s\n' "${WARNINGS[@]:-(none)}")
+
+Full summary:
+$(printf '  %s\n' "${MODULE_SUMMARY[@]}")
 
 Time: $(date '+%Y-%m-%d %H:%M:%S')
 
 --- last 60 log lines ---
-$(tail -n 60 "${LOG_FILE}" 2>/dev/null || echo '(log unavailable)')
+$(log_tail 60)
 EOF
 )"
-    send_email "FAILED (${#FAILURES[@]} of ${#MODULE_SUMMARY[@]} steps)" "${failure_body}"
-    exit 1
-fi
-
-log "===== restic backup finished successfully ====="
-exit 0
+notify "${status}" "${subject}" "${report_body}"
+exit "${exit_code}"
