@@ -18,6 +18,7 @@ Simple restic wrappers tend to have one destination, abort the whole run on the 
 * **Targets are independent.** NAS offline tonight? The local backup and the cloud copy still run. Each step runs in its own subshell, so one target's credentials or errors never leak into another.
 * **It never "fixes" a problem by creating a new repository.** A repo is only initialized when restic itself reports that none exists. A wrong password, an unreachable bucket or a network error is reported as an error.
 * **An unmounted share is never mistaken for a backup destination.** A `path` target with a mount point is refused unless something is really mounted there (optionally of the right filesystem type) — an empty mount-point directory on the local disk, or an idle systemd automount, doesn't count. Dead automounts can be recovered automatically.
+* **Nothing that looks like an outage is allowed to prune real snapshots.** An empty source directory (an unmounted source) fails the backup instead of producing empty snapshots; retention is skipped when the clock is behind the newest snapshot; and the local repo is only pruned after every target has copied what it needs.
 * **Every run reports exactly once:** success, warning or failure — by email, a healthchecks.io-style ping, and/or any command you like (ntfy, Gotify, ...). Being stopped by a timeout or shutdown is reported too.
 * **Adding a target is config, not code.**
 
@@ -54,14 +55,14 @@ sudo systemctl enable --now restic-backup.timer
 
 Then add targets one at a time, running `--validate` after each.
 
-`install.sh` options: `--time HH:MM`, `--enable` (enable the timer immediately), `--no-systemd`, `--config PATH`. It never overwrites an existing config, so re-running it is how you upgrade the script.
+`install.sh` options: `--time HH:MM` (default: keep the installed schedule, 03:00 on first install), `--enable` (enable the timer immediately), `--no-systemd`, `--config PATH`. It never overwrites an existing config, so re-running it is how you upgrade the script. Files it replaces that you changed (units, logrotate, the previous script) are first saved to `/var/backups/restic-backup-install/<timestamp>/`; prefer drop-ins in `restic-backup.service.d/` for local unit changes.
 
 Configuration
 -------------
 
 Everything lives in one file, `/etc/restic-backup.env` by default (or pass a path as the argument, or set `RESTIC_BACKUP_CONFIG`). [`.env.example`](.env.example) documents every setting; [`examples/configs/`](examples/configs/) has a complete four-target example with NFS automounts.
 
-The file is sourced by bash as root, so it is real shell: arrays and `$(hostname)` work. The script refuses to load it — or any password/credentials file — unless it is owned by root, not group/other-writable, and not a symlink.
+The file is sourced by bash as root, so it is real shell: arrays and `$(hostname)` work. The script refuses to load it — or any password/credentials file — unless it is owned by root, not group/other-writable, and not a symlink. The config and `ENV_FILE`s must have Unix line endings (a file saved on Windows is refused). Numbers are plain decimals (`8`, not `08`); `BACKUP_SOURCE` and mount points must be absolute paths.
 
 ### Core settings
 
@@ -75,9 +76,10 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `EXCLUDE_FILE` | — | restic exclude patterns |
 | `ONE_FILE_SYSTEM` | `yes` | `--one-file-system` |
 | `BACKUP_EXTRA_ARGS` | — | Array of extra `restic backup` flags |
-| `RESTIC_TAG` / `RESTIC_HOST` | `daily` / hostname | Snapshot tag and host; retention and copies are scoped to these |
+| `RESTIC_TAG` / `RESTIC_HOST` | `daily` / `uname -n` | Snapshot tag and host; retention and copies are scoped to these. Set `RESTIC_HOST` explicitly if the hostname can change (containers, reinstalls) |
 | `KEEP_DAILY` `KEEP_WEEKLY` `KEEP_MONTHLY` `KEEP_YEARLY` | `7` `0` `0` `0` | Retention; `0` = off for that tier, all `0` = never forget/prune |
 | `AUTO_INIT` | `yes` | Create a repo when restic reports none exists. `no` = report instead |
+| `LOCAL_RETENTION_WAITS_FOR_TARGETS` | `yes` | Skip local `forget --prune` in a run where any target failed, so a target that is down longer than the local retention window still gets every snapshot when it comes back. `no` = always prune |
 | `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
 | `CHECK_READ_DATA_SUBSET` | — | e.g. `5%`: also verify that share of the local repo's data each run |
 | `LOG_FILE` / `LOCK_FILE` | `/var/log/restic-backup.log` / `/run/restic-backup.lock` | |
@@ -109,17 +111,26 @@ New target repositories are created with the local repo's chunker parameters (`-
 | `MAIL_ON_WARNING` / `MAIL_ON_SUCCESS` | `yes` / `no` | Failures are always emailed |
 | `HEALTHCHECK_URL` | — | Pinged at `/start`, on success, and at `/fail` — also catches runs that never happen |
 | `NOTIFY_CMD` | — | Run after every run with `RB_STATUS`, `RB_SUBJECT`, `RB_HOST` set and the report on stdin |
+| `NOTIFY_TIMEOUT` | `120` | Seconds before `mail` or `NOTIFY_CMD` is killed, so a hung MTA/webhook can't hang the run |
 
 How a run works
 ---------------
 
 1. **Preflight** — config, permissions, restic version, mounts, lock. Anything wrong here means nothing can run: you're notified and it stops.
-2. **Local backup**, then retention (`forget --prune`) on the local repo.
-3. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` → retention → optional check. A failure skips the rest of *that* target only.
-4. **`restic check`** of the local repo.
-5. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success.
+2. **Snapshot sanity** (read-only) — if the newest existing snapshot is newer than the system clock (booted before NTP sync, dead RTC battery), retention is skipped on every repository this run, because `forget` would delete the snapshot being taken. If the tag only has snapshots under another hostname, you get a warning (see `RESTIC_HOST`).
+3. **Local backup.** Refused if a source is an empty directory (almost always an unmounted disk or share).
+4. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` → retention → optional check. A failure skips the rest of *that* target only.
+5. **Local retention** (`forget --prune`) — after the targets, and skipped if the local backup or (with `LOCAL_RETENTION_WAITS_FOR_TARGETS=yes`) any target failed.
+6. **`restic check`** of the local repo.
+7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures.
 
-Exit status: `0` success or warnings only, `1` failure. `--validate` exits `1` if it found problems.
+Exit status: `0` success or warnings only, `1` failure, `128+N` if stopped by signal N (`143` for SIGTERM from systemd). `--validate` exits `1` if it found problems; bad command-line options exit `2`.
+
+### Interrupted runs, retries and repository creation
+
+* restic's backup, copy and prune are crash-safe: after a power loss, `SIGKILL` or container restart, the next run simply redoes the work (deduplicated, so it's cheap). Stale restic locks left by a killed run are removed automatically (`restic unlock`, which only removes locks whose process is gone or that are older than 30 minutes).
+* A repository is only created when restic reports none exists — and even then not if the directory already has content (an interrupted `init`, a deleted `config`, a wrong path), not if the target's mount vanished since it was checked, and not if a remote backend's "not found" doesn't repeat a few seconds later. A new `path` target repo created on the root filesystem without a `MOUNTPOINT` (an unplugged USB disk) is reported as a warning.
+* Retention day/week boundaries use the machine's local time zone. Keep `TZ` stable (set it explicitly in containers); log lines carry the UTC offset.
 
 ### Mount recovery (`AUTOMOUNT_RECOVER=yes`)
 
@@ -128,7 +139,7 @@ Systemd automounts nested under another mount (e.g. NFS shares mounted under `/m
 Scheduling
 ----------
 
-**systemd** (installed by `install.sh`): [`examples/systemd/`](examples/systemd/) has the service, timer, the automount drop-in, and an optional [`hardening.conf`](examples/systemd/restic-backup.service.d/hardening.conf). If you enable sandboxing, read the comments in that file: under `ProtectSystem=strict`, postfix can't queue mail and restic can't write its cache unless the right paths are allowed — and both fail quietly.
+**systemd** (installed by `install.sh`): [`examples/systemd/`](examples/systemd/) has the service, timer, the automount drop-in, and an optional [`hardening.conf`](examples/systemd/restic-backup.service.d/hardening.conf). The service is ordered after `time-sync.target`; to make a catch-up run right after boot actually wait for NTP, enable `systemd-time-wait-sync.service`. If you enable sandboxing, read the comments in that file: under `ProtectSystem=strict`, postfix can't queue mail and restic can't write its cache unless the right paths are allowed — and both fail quietly.
 
 Don't use `ConditionPathIsMountPoint=` for the backup disk: if the condition fails, systemd skips the run silently and you're never told. Set `LOCAL_MOUNTPOINT` instead; the script checks it and notifies you.
 
@@ -178,6 +189,11 @@ Troubleshooting
 * **"restic X is too old"** — see [Installing restic](#installing-restic).
 * **No email** — test `echo test | mail -s test you@example.com` on its own first. Under systemd sandboxing, see `hardening.conf`.
 * **"another backup run is already in progress"** — a run is still going (check `systemctl status restic-backup`), or one is hung on an unreachable NFS server; the systemd unit's `TimeoutStartSec` ends those.
+* **"backup source ... is an empty directory (unmounted?)"** — mount it, or remove it from `BACKUP_SOURCE`. Nothing was backed up and no retention ran.
+* **"the newest snapshot (...) is newer than the system clock"** — fix the clock (`timedatectl`). If the clock was right and that snapshot's time is wrong, `restic forget <id>` it. Retention resumes on the next run.
+* **"snapshots only for host(s) X, none for RESTIC_HOST=Y"** — the hostname changed. Set `RESTIC_HOST=X` in the config to continue the old history. Expected once if several machines deliberately share one local repo.
+* **"exists and is not empty, but restic finds no repository config in it"** — look inside: a half-finished `init` (delete the directory), or the wrong `REPO` path.
+* **"local retention: SKIPPED (a target failed)"** — by design (`LOCAL_RETENTION_WAITS_FOR_TARGETS`); the local repo grows until the target is fixed.
 
 Upgrading from v1
 -----------------
@@ -190,10 +206,18 @@ v1 configs keep working, with these changes (details in [CHANGELOG.md](CHANGELOG
 * Copies and retention are scoped to `RESTIC_HOST` as well as `RESTIC_TAG`.
 * Email subjects include the hostname by default (`MAIL_SUBJECT_TAG`).
 
+### Upgrading to 2.1
+
+No config changes are required. Behaviour changes worth knowing (details in [CHANGELOG.md](CHANGELOG.md)):
+
+* Local retention now runs after the targets and is skipped in runs where a target failed (`LOCAL_RETENTION_WAITS_FOR_TARGETS=no` restores the old behaviour). Reports list it as its own step, so step counts in email subjects go up by one.
+* An empty source directory fails the local backup; relative `BACKUP_SOURCE` paths, numbers with leading zeros (`08`) and CRLF config files are refused at startup.
+* `RESTIC_HOST` defaults to `uname -n` (the same value `hostname` printed).
+
 Tests
 -----
 
-`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (22 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, ...). CI runs shellcheck and the tests on the oldest supported restic.
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (32 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, ...). CI runs shellcheck and the tests on the oldest supported restic.
 
 License
 -------

@@ -2,13 +2,15 @@
 #
 # restic-backup.sh -- config-driven, multi-target restic backup orchestrator.
 #
-# Backs up one or more directories to a LOCAL restic repository, applies
-# retention, then copies the snapshots to any number of additional targets
-# (another mounted path, S3-compatible storage, or any other restic backend)
-# and applies retention there too. Finally checks the local repository.
+# Backs up one or more directories to a LOCAL restic repository, copies the
+# snapshots to any number of additional targets (another mounted path,
+# S3-compatible storage, or any other restic backend) and applies retention
+# there, then applies retention to the local repository (after the targets,
+# so nothing is pruned before a reachable target has it). Finally checks
+# the local repository.
 #
 # Design rules:
-#   - Every step (local backup, each target, the check) is an independent
+#   - Every step (local backup, each target, local retention, the check) is an independent
 #     module run in a subshell. One step failing never stops the others, and
 #     nothing a module does (sourced credentials, `set +e`) leaks out of it.
 #   - A repository is only ever `restic init`ed when restic itself reports
@@ -19,6 +21,9 @@
 #     mounted there (optionally of a given filesystem type), so a repository
 #     is never created inside an empty local mount-point directory. Dead
 #     systemd automounts can optionally be recovered.
+#   - Nothing that looks like an outage may prune real snapshots: an empty
+#     source directory fails the backup, and retention is skipped when the
+#     clock is behind the newest snapshot.
 #   - Every run ends in exactly one status: success, warning or failure, and
 #     is reported once (email / NOTIFY_CMD / healthcheck ping, as configured).
 #
@@ -33,7 +38,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.1.0"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -41,6 +46,17 @@ readonly RESTIC_MIN_VERSION="0.17.0"
 readonly RC_OK=0
 readonly RC_FAIL=1
 readonly RC_WARN=2
+readonly RC_SKIP=3   # step deliberately not run; neither failure nor warning
+readonly RC_CLOCK=4  # snapshot sanity: clock behind newest snapshot
+
+# A snapshot this many seconds newer than "now" means the clock went back.
+readonly CLOCK_SKEW_TOLERANCE=300
+
+# Hostname without depending on the `hostname` binary (absent on some
+# minimal systems/containers; an empty RESTIC_HOST makes `restic copy` and
+# `forget` silently match nothing).
+HOST_NAME="$(uname -n 2>/dev/null || true)"
+readonly HOST_NAME
 
 # ---- Command line -------------------------------------------------------------
 usage() {
@@ -121,6 +137,13 @@ assert_safe_to_source() {
     return 0
 }
 
+# has_cr PATH -- true if PATH contains a carriage return. A CRLF config or
+# env file (edited on Windows) gives every value a trailing \r: LOCAL_REPO
+# then names a different, non-existent directory and gets a fresh repo.
+has_cr() {
+    grep -q $'\r' "$1" 2>/dev/null
+}
+
 # is_world_readable PATH -- true if "other" has read permission.
 is_world_readable() {
     local perms
@@ -139,6 +162,10 @@ if [[ ! -e "${CONFIG_FILE}" ]]; then
 fi
 if ! reason="$(assert_safe_to_source "${CONFIG_FILE}")"; then
     echo "ERROR: ${CONFIG_FILE} ${reason}" >&2
+    exit 1
+fi
+if has_cr "${CONFIG_FILE}"; then
+    printf 'ERROR: %s has Windows (CRLF) line endings -- run: sed -i %q %q\n' "${CONFIG_FILE}" 's/\r$//' "${CONFIG_FILE}" >&2
     exit 1
 fi
 
@@ -167,7 +194,7 @@ readonly ONE_FILE_SYSTEM="${ONE_FILE_SYSTEM:-yes}"
 readonly LOCK_FILE="${LOCK_FILE:-/run/restic-backup.lock}"
 readonly LOG_FILE="${LOG_FILE:-/var/log/restic-backup.log}"
 readonly RESTIC_TAG="${RESTIC_TAG:-daily}"
-readonly RESTIC_HOST="${RESTIC_HOST:-$(hostname)}"
+readonly RESTIC_HOST="${RESTIC_HOST:-${HOST_NAME}}"
 readonly KEEP_DAILY="${KEEP_DAILY:-7}"
 readonly KEEP_WEEKLY="${KEEP_WEEKLY:-0}"
 readonly KEEP_MONTHLY="${KEEP_MONTHLY:-0}"
@@ -176,6 +203,7 @@ readonly AUTO_INIT="${AUTO_INIT:-yes}"
 readonly RETRY_LOCK="${RETRY_LOCK:-10m}"
 readonly CHECK_READ_DATA_SUBSET="${CHECK_READ_DATA_SUBSET:-}"
 readonly ENABLED_TARGETS="${ENABLED_TARGETS:-}"
+readonly LOCAL_RETENTION_WAITS_FOR_TARGETS="${LOCAL_RETENTION_WAITS_FOR_TARGETS:-yes}"
 
 readonly MOUNT_RECOVER_ATTEMPTS="${MOUNT_RECOVER_ATTEMPTS:-3}"
 readonly MOUNT_TRIGGER_TIMEOUT="${MOUNT_TRIGGER_TIMEOUT:-30}"
@@ -184,11 +212,12 @@ readonly MOUNT_FALLBACK_TIMEOUT="${MOUNT_FALLBACK_TIMEOUT:-60}"
 readonly TIMEOUT_KILL_AFTER=10
 
 readonly MAIL_TO="${MAIL_TO:-}"
-readonly MAIL_SUBJECT_TAG="${MAIL_SUBJECT_TAG:-[restic-backup $(hostname)]}"
+readonly MAIL_SUBJECT_TAG="${MAIL_SUBJECT_TAG:-[restic-backup ${HOST_NAME}]}"
 readonly MAIL_ON_WARNING="${MAIL_ON_WARNING:-yes}"
 readonly MAIL_ON_SUCCESS="${MAIL_ON_SUCCESS:-no}"
 readonly NOTIFY_CMD="${NOTIFY_CMD:-}"
 readonly HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
+readonly NOTIFY_TIMEOUT="${NOTIFY_TIMEOUT:-120}"
 
 RESTIC_BIN="${RESTIC_BIN:-$(command -v restic || echo /usr/bin/restic)}"
 MAIL_BIN="$(command -v mail || echo /usr/bin/mail)"
@@ -209,15 +238,24 @@ declare -a FAILURES=()
 declare -a WARNINGS=()
 declare -a MODULE_SUMMARY=()
 declare -a TARGETS=()
+# Set to "yes" before any module runs when the clock is behind the newest
+# snapshot; apply_retention then refuses to forget anything this run.
+RETENTION_BLOCKED="no"
 
 # ---- Logging & notification ----------------------------------------------------
+
+# now_ts -- local time WITH UTC offset, so log lines stay unambiguous across
+# DST changes and can be matched against restic snapshot times.
+now_ts() {
+    date '+%Y-%m-%d %H:%M:%S %z'
+}
 
 # log MESSAGE -- timestamped, to stdout and (in backup mode) LOG_FILE.
 # `|| true`: a logging failure (disk full, unwritable log) must never be
 # what aborts the script before the real problem gets reported.
 log() {
     local line
-    line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    line="[$(now_ts)] $*"
     if [[ "${MODE}" == "validate" ]]; then
         printf '%s\n' "${line}"
     else
@@ -241,6 +279,19 @@ log_tail() {
     tail -n "$1" "${LOG_FILE}" 2>/dev/null || echo '(log unavailable)'
 }
 
+# notifier_run CMD... -- run a notifier (mail, NOTIFY_CMD) bounded by
+# NOTIFY_TIMEOUT and with the run lock (fd 200) closed. Without the
+# timeout a hung MTA/webhook keeps the run alive until systemd kills it and
+# the report is lost; without closing fd 200 anything the notifier leaves
+# running in the background holds the lock and blocks the next run.
+notifier_run() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k "${TIMEOUT_KILL_AFTER}" "${NOTIFY_TIMEOUT}" "$@" 200>&-
+    else
+        "$@" 200>&-
+    fi
+}
+
 # send_email SUBJECT BODY -- best effort, never fatal. printf '%s' (not
 # echo -e) so nothing in the body is interpreted as an escape sequence.
 send_email() {
@@ -254,7 +305,7 @@ send_email() {
         log "WARNING: 'mail' binary not found -- skipping email (subject: ${subject})"
         return 0
     fi
-    if ! printf '%s\n' "${body}" | "${MAIL_BIN}" -s "${MAIL_SUBJECT_TAG} ${subject}" "${MAIL_TO}"; then
+    if ! printf '%s\n' "${body}" | notifier_run "${MAIL_BIN}" -s "${MAIL_SUBJECT_TAG} ${subject}" "${MAIL_TO}"; then
         log "WARNING: failed to send email (subject: ${subject})"
     fi
 }
@@ -273,7 +324,7 @@ healthcheck_ping() {
         return 0
     fi
     if ! printf '%s' "${body:0:100000}" | curl -fsS -m 10 --retry 3 -o /dev/null \
-        --data-binary @- "${HEALTHCHECK_URL%/}${suffix}" 2>/dev/null; then
+        --data-binary @- "${HEALTHCHECK_URL%/}${suffix}" 2>/dev/null 200>&-; then
         log "WARNING: healthcheck ping failed (${HEALTHCHECK_URL%/}${suffix})"
     fi
 }
@@ -305,8 +356,8 @@ notify() {
 
     if [[ -n "${NOTIFY_CMD}" ]]; then
         if ! printf '%s\n' "${body}" | RB_STATUS="${status}" RB_SUBJECT="${subject}" \
-            RB_HOST="$(hostname)" bash -c "${NOTIFY_CMD}"; then
-            log "WARNING: NOTIFY_CMD exited non-zero"
+            RB_HOST="${HOST_NAME}" notifier_run bash -c "${NOTIFY_CMD}"; then
+            log "WARNING: NOTIFY_CMD exited non-zero or timed out after ${NOTIFY_TIMEOUT}s"
         fi
     fi
     return 0
@@ -322,11 +373,11 @@ fail() {
     fi
     local body
     body="$(cat <<EOF
-restic-backup.sh on $(hostname) could not start.
+restic-backup.sh on ${HOST_NAME} could not start.
 
 Reason: ${msg}
 
-Time: $(date '+%Y-%m-%d %H:%M:%S')
+Time: $(now_ts)
 
 --- last 30 log lines ---
 $(log_tail 30)
@@ -345,11 +396,11 @@ on_unexpected_error() {
     log "ERROR: unexpected failure at line ${line}: '${cmd}'"
     local body
     body="$(cat <<EOF
-restic-backup.sh on $(hostname) hit an unexpected error outside the per-target modules.
+restic-backup.sh on ${HOST_NAME} hit an unexpected error outside the per-target modules.
 
 Line: ${line}
 Command: ${cmd}
-Time: $(date '+%Y-%m-%d %H:%M:%S')
+Time: $(now_ts)
 
 --- last 40 log lines ---
 $(log_tail 40)
@@ -371,12 +422,12 @@ on_signal() {
     local done_text body
     done_text="$(printf '  %s\n' "${MODULE_SUMMARY[@]:-(no step had finished yet)}")"
     body="$(cat <<EOF
-restic-backup.sh on $(hostname) was interrupted by SIG${sig} before it finished.
+restic-backup.sh on ${HOST_NAME} was interrupted by SIG${sig} before it finished.
 
 Steps finished before the interruption:
 ${done_text}
 
-Time: $(date '+%Y-%m-%d %H:%M:%S')
+Time: $(now_ts)
 
 --- last 40 log lines ---
 $(log_tail 40)
@@ -396,9 +447,29 @@ version_ge() {
     printf '%s\n%s\n' "$2" "$1" | sort -V -C
 }
 
-# is_uint VALUE -- non-negative integer.
+# is_uint VALUE -- non-negative decimal integer, no leading zeros. "08"
+# would be read as (invalid) octal by bash arithmetic: the error is
+# swallowed inside modules and that retention tier silently disappears.
 is_uint() {
-    [[ "$1" =~ ^[0-9]+$ ]]
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+}
+
+# is_abs_path VALUE
+is_abs_path() {
+    [[ "$1" == /* ]]
+}
+
+# dir_has_entries DIR [IGNORE] -- true if DIR contains anything other than
+# an entry named IGNORE. Does not descend (cheap even on huge trees).
+dir_has_entries() {
+    local dir="$1"
+    local ignore="${2:-}"
+    local entry
+    while IFS= read -r -d '' entry; do
+        [[ -n "${ignore}" && "${entry##*/}" == "${ignore}" ]] && continue
+        return 0
+    done < <(find "${dir}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    return 1
 }
 
 # is_yes_no VALUE
@@ -446,6 +517,10 @@ source_env_file() {
     if ! check_secret_file "${label}" "${path}"; then
         return 1
     fi
+    if has_cr "${path}"; then
+        log "[${label}] ERROR: ${path} has Windows (CRLF) line endings -- run: sed -i 's/\\r\$//' ${path}"
+        return 1
+    fi
     set -a
     # shellcheck disable=SC1090
     if ! source "${path}"; then
@@ -483,6 +558,10 @@ apply_retention() {
         log "[${label}] Retention disabled (all KEEP_* are 0) -- skipping forget/prune"
         return 0
     fi
+    if [[ "${RETENTION_BLOCKED}" == "yes" ]]; then
+        log "[${label}] WARNING: skipping retention -- the system clock is behind the newest snapshot (see snapshot sanity warning)"
+        return 0
+    fi
     log "[${label}] Applying retention (${keep_args[*]}) ..."
     if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
         "${RETRY_LOCK_ARGS[@]}" forget \
@@ -495,32 +574,59 @@ apply_retention() {
     return 0
 }
 
-# ensure_repo LABEL REPO PASSWORD_FILE [copy-chunker]
+# ensure_repo LABEL REPO PASSWORD_FILE CHUNKER_MODE MOUNTPOINT FSTYPES
 # Probes REPO with `restic cat config`:
-#   exit 0  -> exists, fine
+#   exit 0  -> exists, fine; in backup mode stale locks left by an
+#              interrupted run (SIGKILL, power loss, container restart) are
+#              removed with `restic unlock` (stale locks only)
 #   exit 10 -> no repository: init it if AUTO_INIT=yes (in validate mode:
-#              report only); "copy-chunker" makes a new target repo share
-#              the local repo's chunker parameters (best dedup for copy)
+#              report only); CHUNKER_MODE "copy-chunker" makes a new target
+#              repo share the local repo's chunker parameters
 #   exit 12 -> wrong password
 #   other   -> unreachable / permission / lock: report restic's message
-# Never initializes on anything but exit 10.
+# Never initializes on anything but exit 10, and not even then if:
+#   - MOUNTPOINT is set and is no longer a real mount (it vanished since it
+#     was checked),
+#   - REPO is a directory that already has content (an interrupted init,
+#     a deleted/corrupted `config`, or the wrong directory),
+#   - REPO is remote and a second probe a few seconds later no longer says
+#     "does not exist" (transient 404 from the backend).
+# Sets REPO_INIT_WARNED=yes (module-local, modules are subshells) when a
+# filesystem TARGET repo without MOUNTPOINT was created on the root
+# filesystem -- the classic sign of an unplugged USB disk.
+REPO_INIT_WARNED="no"
 ensure_repo() {
     local label="$1"
     local repo="$2"
     local password_file="$3"
     local chunker_mode="${4:-}"
+    local mountpoint="${5:-}"
+    local fstypes="${6:-}"
     local probe_out probe_rc
     local -a init_extra=()
+    local is_path="no"
+    [[ "${repo}" == /* ]] && is_path="yes"
 
     probe_out="$("${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" cat config 2>&1 >/dev/null)"
     probe_rc=$?
 
     case "${probe_rc}" in
         0)
-            [[ "${MODE}" == "validate" ]] && log "[${label}] OK: repository ${repo} opens"
+            if [[ "${MODE}" == "validate" ]]; then
+                log "[${label}] OK: repository ${repo} opens"
+                return 0
+            fi
+            if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" unlock; then
+                log "[${label}] WARNING: 'restic unlock' (stale locks) failed -- continuing"
+            fi
             return 0
             ;;
         10)
+            if [[ "${is_path}" == "yes" && -d "${repo}" ]] && dir_has_entries "${repo}" lost+found; then
+                log "[${label}] ERROR: ${repo} exists and is not empty, but restic finds no repository config in it" \
+                    "(interrupted init, deleted config, or wrong path?) -- refusing to initialize over it; inspect it manually"
+                return 1
+            fi
             if [[ "${MODE}" == "validate" ]]; then
                 if [[ "${AUTO_INIT}" == "yes" ]]; then
                     log "[${label}] NOTE: no repository at ${repo} yet -- it will be initialized on the first run"
@@ -533,6 +639,20 @@ ensure_repo() {
                 log "[${label}] ERROR: no repository at ${repo} and AUTO_INIT=no -- initialize it manually"
                 return 1
             fi
+            if [[ -n "${mountpoint}" ]] && ! is_real_mount "${mountpoint}" "${fstypes}"; then
+                log "[${label}] ERROR: ${mountpoint} is no longer mounted -- refusing to initialize ${repo}"
+                return 1
+            fi
+            if [[ "${is_path}" != "yes" ]]; then
+                sleep 5
+                "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" cat config >/dev/null 2>&1
+                probe_rc=$?
+                if (( probe_rc != 10 )); then
+                    log "[${label}] ERROR: ${repo} first reported 'no repository', then restic exit ${probe_rc} --" \
+                        "backend answers are inconsistent, refusing to initialize"
+                    return 1
+                fi
+            fi
             log "[${label}] No repository at ${repo} -- initializing"
             if [[ "${chunker_mode}" == "copy-chunker" ]]; then
                 init_extra=(--from-repo "${LOCAL_REPO}"
@@ -543,6 +663,12 @@ ensure_repo() {
                 init "${init_extra[@]}"; then
                 log "[${label}] ERROR: repository init failed"
                 return 1
+            fi
+            if [[ "${chunker_mode}" == "copy-chunker" && "${is_path}" == "yes" && -z "${mountpoint}" ]] \
+                && [[ "$(findmnt -n -o TARGET -T "${repo}" 2>/dev/null)" == "/" ]]; then
+                log "[${label}] WARNING: created a NEW repository ${repo} on the root filesystem. If it should be on" \
+                    "a separate disk, that disk is not mounted: set a mount point in the config so this is refused."
+                REPO_INIT_WARNED="yes"
             fi
             return 0
             ;;
@@ -616,7 +742,9 @@ ensure_mount() {
 
     for ((attempt = 1; attempt <= MOUNT_RECOVER_ATTEMPTS; attempt++)); do
         log "[${label}] triggering mount (attempt ${attempt}/${MOUNT_RECOVER_ATTEMPTS})"
-        timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A "${path}" >/dev/null 2>&1 || true
+        # fd 200 (run lock) closed: an `ls` stuck in uninterruptible sleep on a
+        # hard NFS mount must not keep the lock after this run is killed.
+        timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A "${path}" >/dev/null 2>&1 200>&- || true
         if is_real_mount "${path}" "${fstypes}"; then
             log "[${label}] ${path} mounted via automount"
             return 0
@@ -670,7 +798,14 @@ validate_target_config() {
     if [[ "${type}" == "path" ]]; then
         local mountpoint
         mountpoint="$(target_var "${name}" MOUNTPOINT)"
-        if [[ -n "${mountpoint}" ]] && ! path_within "${repo}" "${mountpoint}"; then
+        if [[ -n "${repo}" ]] && ! is_abs_path "${repo}"; then
+            log "ERROR: target '${name}': REPO ${repo} must be an absolute path for type path"
+            ok=1
+        fi
+        if [[ -n "${mountpoint}" ]] && ! is_abs_path "${mountpoint}"; then
+            log "ERROR: target '${name}': MOUNTPOINT ${mountpoint} must be an absolute path"
+            ok=1
+        elif [[ -n "${mountpoint}" ]] && ! path_within "${repo}" "${mountpoint}"; then
             log "ERROR: target '${name}': REPO ${repo} is not inside MOUNTPOINT ${mountpoint}"
             ok=1
         fi
@@ -711,12 +846,16 @@ preflight() {
 
     # Numeric / yes-no settings.
     for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY \
-               MOUNT_RECOVER_ATTEMPTS MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT; do
+               MOUNT_RECOVER_ATTEMPTS MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT \
+               NOTIFY_TIMEOUT; do
         if ! is_uint "${!key}"; then
-            fail "${key} must be a non-negative integer, got '${!key}'"
+            fail "${key} must be a non-negative decimal integer without leading zeros, got '${!key}'"
         fi
     done
-    for key in ONE_FILE_SYSTEM AUTO_INIT MAIL_ON_WARNING MAIL_ON_SUCCESS; do
+    if (( NOTIFY_TIMEOUT == 0 )); then
+        fail "NOTIFY_TIMEOUT must be at least 1"
+    fi
+    for key in ONE_FILE_SYSTEM AUTO_INIT MAIL_ON_WARNING MAIL_ON_SUCCESS LOCAL_RETENTION_WAITS_FOR_TARGETS; do
         if ! is_yes_no "${!key}"; then
             fail "${key} must be yes or no, got '${!key}'"
         fi
@@ -739,7 +878,16 @@ preflight() {
         fail "invalid target configuration in ${CONFIG_FILE} (see errors above)"
     fi
 
+    # Snapshot identity. An empty host makes `copy`/`forget --host ""`
+    # match nothing (targets silently get no snapshots).
+    if [[ -z "${RESTIC_HOST}" ]]; then
+        fail "RESTIC_HOST is empty and the hostname could not be determined -- set RESTIC_HOST in ${CONFIG_FILE}"
+    fi
+
     # Local repository.
+    if [[ -n "${LOCAL_MOUNTPOINT}" ]] && ! is_abs_path "${LOCAL_MOUNTPOINT}"; then
+        fail "LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT} must be an absolute path"
+    fi
     if [[ -n "${LOCAL_MOUNTPOINT}" ]]; then
         if ! is_real_mount "${LOCAL_MOUNTPOINT}"; then
             fail "LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT} is not mounted -- refusing to back up into an unmounted mount point"
@@ -760,6 +908,12 @@ preflight() {
         fail "BACKUP_SOURCE is empty"
     fi
     for src in "${SOURCES[@]}"; do
+        # Relative paths are recorded relative to the working directory, so
+        # cron, systemd and manual runs would form separate snapshot groups
+        # that retention and parent detection treat as unrelated.
+        if ! is_abs_path "${src}"; then
+            fail "backup source ${src} must be an absolute path"
+        fi
         if [[ ! -e "${src}" ]]; then
             fail "backup source ${src} does not exist"
         fi
@@ -778,14 +932,75 @@ preflight() {
 }
 
 # ==============================================================================
-# Modules -- each runs in a subshell and returns RC_OK / RC_WARN / RC_FAIL.
+# Modules -- each runs in a subshell and returns RC_OK / RC_WARN / RC_FAIL
+# (or RC_SKIP / RC_CLOCK where noted).
 # ==============================================================================
+
+# module_snapshot_sanity -- before anything is written, look at the newest
+# existing snapshot of each host/path group in the local repo (read-only,
+# no lock). Returns:
+#   RC_CLOCK  the clock is behind the newest snapshot (booted before NTP
+#             sync, dead RTC battery, wrong container clock): a new snapshot
+#             would be the "oldest" and `forget` would delete it at once, so
+#             the caller blocks retention for this run
+#   RC_WARN   snapshots with RESTIC_TAG exist only under other hostnames:
+#             the hostname changed (rename, reinstall, container restart), so
+#             host-scoped copy/retention will never touch the old snapshots
+#   RC_OK     otherwise, including "no repository yet" (the local backup
+#             step reports real repository errors)
+module_snapshot_sanity() (
+    set +e
+    local json rc now newest t ts
+    local -a hosts=()
+
+    json="$("${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" \
+        --no-lock snapshots --tag "${RESTIC_TAG}" --latest 1 --json 2>/dev/null)"
+    rc=$?
+    if (( rc != 0 )); then
+        return "${RC_OK}"
+    fi
+
+    now="$(date +%s)"
+    newest=0
+    while IFS= read -r t; do
+        ts="$(date -d "${t}" +%s 2>/dev/null)" || continue
+        (( ts > newest )) && newest="${ts}"
+    done < <(grep -o '"time":"[^"]*"' <<< "${json}" | cut -d'"' -f4)
+
+    if (( newest > now + CLOCK_SKEW_TOLERANCE )); then
+        log "[sanity] WARNING: the newest snapshot ($(date -d "@${newest}" '+%Y-%m-%d %H:%M:%S %z')) is newer than" \
+            "the system clock ($(now_ts)). Retention is SKIPPED on every repository this run, because" \
+            "forget would delete the snapshot being taken now. Fix the clock (timedatectl, NTP); if that snapshot's" \
+            "time is the wrong one, remove it with 'restic forget <id>'."
+        return "${RC_CLOCK}"
+    fi
+
+    mapfile -t hosts < <(grep -o '"hostname":"[^"]*"' <<< "${json}" | cut -d'"' -f4 | sort -u)
+    if (( ${#hosts[@]} > 0 )) && ! printf '%s\n' "${hosts[@]}" | grep -qxF -- "${RESTIC_HOST}"; then
+        log "[sanity] WARNING: the local repo has '${RESTIC_TAG}' snapshots only for host(s) ${hosts[*]}, none for" \
+            "RESTIC_HOST=${RESTIC_HOST}. If the hostname changed, set RESTIC_HOST to the old name -- copies and" \
+            "retention are scoped to RESTIC_HOST, so the old snapshots would never be copied or pruned."
+        return "${RC_WARN}"
+    fi
+    return "${RC_OK}"
+)
 
 module_local_backup() (
     set +e
+    local src
     log "--- [local] Backing up ${SOURCES[*]} to ${LOCAL_REPO} ---"
 
-    if ! ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}"; then
+    # An empty source directory is almost always an unmounted share or disk.
+    # Backing it up would succeed, and after KEEP_DAILY runs retention would
+    # have replaced every real snapshot (locally and on every target).
+    for src in "${SOURCES[@]}"; do
+        if [[ -d "${src}" ]] && ! dir_has_entries "${src}"; then
+            log "[local] ERROR: backup source ${src} is an empty directory (unmounted?) -- refusing to back up"
+            return "${RC_FAIL}"
+        fi
+    done
+
+    if ! ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" "" "${LOCAL_MOUNTPOINT}" ""; then
         return "${RC_FAIL}"
     fi
 
@@ -796,28 +1011,36 @@ module_local_backup() (
 
     # Exit 3 = snapshot written but some source files could not be read:
     # a WARNING (retention still runs), not a failed backup.
-    local backup_rc module_rc="${RC_OK}"
+    local backup_rc
     run_logged "${RESTIC_BIN}" "${RETRY_LOCK_ARGS[@]}" backup "${args[@]}" "${SOURCES[@]}"
     backup_rc=$?
     case "${backup_rc}" in
         0)
             log "[local] Backup complete."
+            return "${RC_OK}"
             ;;
         3)
             log "[local] WARNING: snapshot created, but some source files could not be read (restic exit 3) -- see errors above"
-            module_rc="${RC_WARN}"
+            return "${RC_WARN}"
             ;;
         *)
             log "[local] ERROR: restic backup failed (exit ${backup_rc})"
             return "${RC_FAIL}"
             ;;
     esac
+)
 
+# module_local_retention -- forget/prune on the local repo. Runs after the
+# targets so that every reachable target has copied a snapshot before it
+# can be pruned locally.
+module_local_retention() (
+    set +e
+    log "--- [local] Retention ---"
     if ! apply_retention "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" \
         "${KEEP_DAILY}" "${KEEP_WEEKLY}" "${KEEP_MONTHLY}" "${KEEP_YEARLY}"; then
         return "${RC_FAIL}"
     fi
-    return "${module_rc}"
+    return "${RC_OK}"
 )
 
 # module_target NAME -- copy snapshots to one target and apply retention
@@ -826,6 +1049,7 @@ module_target() (
     set +e
     local name="$1"
     local type repo password_file env_file mountpoint fstypes recover check
+    local module_rc="${RC_OK}"
 
     type="$(target_var "${name}" TYPE)"
     repo="$(target_var "${name}" REPO)"
@@ -835,6 +1059,7 @@ module_target() (
     fstypes="$(target_var "${name}" MOUNT_FSTYPE)"
     recover="$(target_var "${name}" AUTOMOUNT_RECOVER no)"
     check="$(target_var "${name}" CHECK no)"
+    [[ "${type}" == "path" ]] || { mountpoint=""; fstypes=""; }
 
     log "--- [${name}] Target '${name}' (type ${type}): ${repo} ---"
 
@@ -865,9 +1090,10 @@ module_target() (
             ;;
     esac
 
-    if ! ensure_repo "${name}" "${repo}" "${password_file}" copy-chunker; then
+    if ! ensure_repo "${name}" "${repo}" "${password_file}" copy-chunker "${mountpoint}" "${fstypes}"; then
         return "${RC_FAIL}"
     fi
+    [[ "${REPO_INIT_WARNED}" == "yes" ]] && module_rc="${RC_WARN}"
     if [[ "${MODE}" == "validate" ]]; then
         return "${RC_OK}"
     fi
@@ -895,12 +1121,13 @@ module_target() (
 
     if [[ "${check}" == "yes" ]]; then
         log "[${name}] Running repository structure check ..."
-        if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" check; then
+        if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+            "${RETRY_LOCK_ARGS[@]}" check; then
             log "[${name}] ERROR: repository check failed"
             return "${RC_FAIL}"
         fi
     fi
-    return "${RC_OK}"
+    return "${module_rc}"
 )
 
 module_local_check() (
@@ -910,17 +1137,18 @@ module_local_check() (
         args=(--read-data-subset "${CHECK_READ_DATA_SUBSET}")
     fi
     log "--- [check] Checking local repository${CHECK_READ_DATA_SUBSET:+ (reading ${CHECK_READ_DATA_SUBSET} of data)} ---"
-    if ! run_logged "${RESTIC_BIN}" check "${args[@]}"; then
+    if ! run_logged "${RESTIC_BIN}" "${RETRY_LOCK_ARGS[@]}" check "${args[@]}"; then
         log "[check] ERROR: repository check failed"
         return "${RC_FAIL}"
     fi
     return "${RC_OK}"
 )
 
-# record_module LABEL RC -- file a module's outcome.
+# record_module LABEL RC [SKIP_REASON] -- file a module's outcome.
 record_module() {
     local label="$1"
     local rc="$2"
+    local reason="${3:-}"
     case "${rc}" in
         "${RC_OK}")
             MODULE_SUMMARY+=("${label}: OK")
@@ -928,6 +1156,9 @@ record_module() {
         "${RC_WARN}")
             MODULE_SUMMARY+=("${label}: WARNING")
             WARNINGS+=("${label}")
+            ;;
+        "${RC_SKIP}")
+            MODULE_SUMMARY+=("${label}: SKIPPED${reason:+ (${reason})}")
             ;;
         *)
             MODULE_SUMMARY+=("${label}: FAILED")
@@ -949,7 +1180,14 @@ preflight
 # ---- Validate mode -------------------------------------------------------------
 if [[ "${MODE}" == "validate" ]]; then
     log "Config ${CONFIG_FILE}: static checks passed"
-    rc=0; ( set +e; ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" ) || rc=$?
+    rc=0
+    for src in "${SOURCES[@]}"; do
+        if [[ -d "${src}" ]] && ! dir_has_entries "${src}"; then
+            log "[local] ERROR: backup source ${src} is an empty directory (unmounted?) -- a backup would refuse it"
+            rc="${RC_FAIL}"
+        fi
+    done
+    ( set +e; ensure_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" "" "${LOCAL_MOUNTPOINT}" "" ) || rc=$?
     record_module "local" "${rc}"
     for name in "${TARGETS[@]}"; do
         rc=0; module_target "${name}" || rc=$?
@@ -986,14 +1224,52 @@ fi
 log "===== Starting restic backup (restic-backup.sh ${SCRIPT_VERSION}, host ${RESTIC_HOST}) ====="
 healthcheck_ping "/start"
 
+# `restic check` builds a temporary cache (restic-check-cache-*) inside the
+# restic cache directory and deletes it on exit; a killed run leaves it
+# behind, one per interrupted check. We hold the run lock, so day-old ones
+# are leftovers.
+check_cache_parent="${RESTIC_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/restic}"
+if [[ -d "${check_cache_parent}" ]]; then
+    find "${check_cache_parent}" -mindepth 1 -maxdepth 1 -type d -name 'restic-check-cache-*' -mmin +1440 \
+        -exec rm -rf -- {} + 2>/dev/null \
+        || log "WARNING: could not remove old restic check caches in ${check_cache_parent}"
+fi
+
 # `cmd || rc=$?` keeps a non-zero module status from tripping `set -e`.
+rc=0; module_snapshot_sanity || rc=$?
+if (( rc == RC_CLOCK )); then
+    RETENTION_BLOCKED="yes"
+    record_module "snapshot sanity (clock)" "${RC_WARN}"
+elif (( rc != RC_OK )); then
+    record_module "snapshot sanity (host)" "${RC_WARN}"
+fi
+
 rc=0; module_local_backup || rc=$?
 record_module "local backup" "${rc}"
+local_backup_rc="${rc}"
 
+target_failed="no"
 for name in "${TARGETS[@]}"; do
     rc=0; module_target "${name}" || rc=$?
     record_module "target ${name}" "${rc}"
+    if (( rc != RC_OK && rc != RC_WARN )); then
+        target_failed="yes"
+    fi
 done
+
+# Local retention last: a target that is unreachable for longer than the
+# local retention window would otherwise never receive the snapshots pruned
+# meanwhile (a permanent gap in its history, e.g. lost offsite monthlies).
+if (( local_backup_rc != RC_OK && local_backup_rc != RC_WARN )); then
+    record_module "local retention" "${RC_SKIP}" "local backup failed"
+elif [[ "${target_failed}" == "yes" && "${LOCAL_RETENTION_WAITS_FOR_TARGETS}" == "yes" ]]; then
+    log "[local] Retention skipped: a target failed, keeping local snapshots until every target has copied them" \
+        "(LOCAL_RETENTION_WAITS_FOR_TARGETS=yes)"
+    record_module "local retention" "${RC_SKIP}" "a target failed"
+else
+    rc=0; module_local_retention || rc=$?
+    record_module "local retention" "${rc}"
+fi
 
 rc=0; module_local_check || rc=$?
 record_module "local repository check" "${rc}"
@@ -1023,7 +1299,7 @@ fi
 log "===== restic backup ${outcome} ====="
 
 report_body="$(cat <<EOF
-restic-backup.sh on $(hostname) ${outcome}.
+restic-backup.sh on ${HOST_NAME} ${outcome}.
 
 Failed steps:
 $(printf '  - %s\n' "${FAILURES[@]:-(none)}")
@@ -1034,7 +1310,7 @@ $(printf '  - %s\n' "${WARNINGS[@]:-(none)}")
 Full summary:
 $(printf '  %s\n' "${MODULE_SUMMARY[@]}")
 
-Time: $(date '+%Y-%m-%d %H:%M:%S')
+Time: $(now_ts)
 
 --- last 60 log lines ---
 $(log_tail 60)

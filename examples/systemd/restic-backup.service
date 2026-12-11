@@ -3,6 +3,11 @@
 Description=restic-backup: local backup + copies to all targets
 Wants=network-online.target
 After=network-online.target
+# Persistent=true in the timer can start a catch-up run right after boot.
+# Retention is skipped automatically if the clock is behind the newest
+# snapshot, but to actually wait for NTP sync before the run, also enable
+# systemd-time-wait-sync.service (it delays time-sync.target until synced).
+After=time-sync.target
 # If LOCAL_REPO is on its own disk, order after its mount, e.g.:
 #   After=mnt-backup.mount
 # Do NOT add ConditionPathIsMountPoint= for it: a failed Condition makes

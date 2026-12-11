@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.1.0
+
+Boundary hardening: inputs, clocks, interrupted runs and installs that could
+silently lose snapshots, crash a run, or make every later run fail.
+
+### Fixed -- silent data loss
+- **An empty source directory (unmounted disk/share) produced "successful" empty snapshots**; after `KEEP_DAILY` runs, retention had replaced every real snapshot locally and on every target. An empty source directory now fails the local backup (no snapshot, no retention); `--validate` reports it.
+- **A clock behind the newest snapshot deleted the new backup immediately** (catch-up run at boot before NTP sync, dead RTC battery): `forget` treated the new snapshot as the oldest. A read-only sanity step now compares the newest snapshot with the clock and skips retention on every repository for that run, with a warning.
+- **Retention values with a leading zero (`08`, `09`) were silently dropped** (invalid octal in bash arithmetic, error swallowed), pruning that whole tier. Numbers must now be plain decimals.
+- **Local retention ran before the targets**, so a target that was down for longer than the local retention window never received the snapshots pruned meanwhile (permanent gaps, e.g. missing offsite monthlies). Local retention now runs after the targets and, by default, is skipped in runs where a target failed (`LOCAL_RETENTION_WAITS_FOR_TARGETS`).
+- **A CRLF (Windows) config gave every value a trailing `\r`**: `LOCAL_REPO` named a non-existent directory and a fresh repository was created next to the real one. CRLF configs and `ENV_FILE`s are refused.
+- **`restic init` could run over a directory that has content but no `config`** (interrupted init, deleted config, wrong path), after a mount vanished between the mount check and the init, or after a single transient "not found" from a remote backend. All three now refuse to initialize; a new `path` target repo created on the root filesystem without `MOUNTPOINT` (an unplugged USB disk) is a warning.
+- **A missing `hostname` binary left `RESTIC_HOST` empty**, and `copy --host ""` / `forget --host ""` silently matched nothing. The default is now `uname -n`, and an empty host is refused.
+
+### Fixed -- failing or duplicated work after an interrupted run
+- **Stale restic locks** left by `SIGKILL`, power loss or a container restart made `forget --prune` fail on every later run until a manual `restic unlock`. Each repository is now unlocked (stale locks only) after it is opened.
+- **A hostname change** (rename, reinstall, container restart) silently split the history: host-scoped copy and retention never touched the old snapshots again. The run now warns when the tag has snapshots only under other hostnames.
+- **Relative `BACKUP_SOURCE` paths** were recorded relative to the working directory, so cron, systemd and manual runs formed unrelated snapshot groups. Sources must be absolute.
+- **A hung `mail` or `NOTIFY_CMD` hung the whole run** until systemd killed it (and the report was lost), and anything a notifier left running in the background held the run lock, blocking the next run. Notifiers are bounded by `NOTIFY_TIMEOUT` and never inherit the lock; neither does the automount trigger (an `ls` stuck on a hard NFS mount).
+- **Temporary `restic check` caches** left behind by killed runs accumulated in the restic cache directory; day-old ones are removed at the start of a run.
+- `restic check` (local and `TARGET_<NAME>_CHECK`) now honours `RETRY_LOCK`.
+
+### Fixed -- install.sh
+- Sourced the config as root without the safety checks the script applies, and under `set -u` (an unbound variable produced a broken logrotate file). It now reads the config only if it is safe, tolerating unbound variables.
+- `LOG_FILE` / `--config` values containing `&`, `#` or `|` corrupted the generated logrotate file / service unit; spaces in `--config` broke `Environment=`. Values are now substituted literally (and quoted for systemd).
+- Re-running it silently overwrote locally edited units and logrotate config, and reset the timer to 03:00 unless `--time` was given. Changed files are now saved to `/var/backups/restic-backup-install/<timestamp>/` first, and the installed schedule is kept unless `--time` is passed.
+- Files are replaced atomically (an interrupted install no longer leaves a truncated script for the timer to run). A generated `automounts.conf` that no longer matches any target is removed.
+
+### Changed
+- Log and report timestamps include the UTC offset.
+- Reports list local retention as its own step (step counts in subjects go up by one) and show skipped steps as `SKIPPED (reason)`.
+- Example service is ordered `After=time-sync.target`.
+- Exit status on a signal (`128+N`) is now documented.
+
 ## 2.0.0
 
 ### Fixed

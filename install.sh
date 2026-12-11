@@ -4,10 +4,15 @@
 # units and logrotate config. Safe to re-run: an existing config is never
 # overwritten, the script and units are updated in place.
 #
+# Installed files that already exist with different content (e.g. a unit
+# you edited) are copied to /var/backups/restic-backup-install/<timestamp>/
+# first, then replaced atomically.
+#
 # Usage:
 #   sudo ./install.sh [--time HH:MM] [--enable] [--no-systemd] [--config PATH]
 #
-#   --time HH:MM   daily run time for the timer (default 03:00)
+#   --time HH:MM   daily run time for the timer (default: keep the installed
+#                  timer's schedule; 03:00 on a first install)
 #   --enable       enable + start the timer (default: installed, not enabled,
 #                  so you can --validate and do a manual run first)
 #   --no-systemd   don't install systemd units (e.g. you use cron)
@@ -21,13 +26,13 @@ readonly BIN_DST="/usr/local/sbin/restic-backup.sh"
 readonly UNIT_DIR="/etc/systemd/system"
 readonly LOGROTATE_DST="/etc/logrotate.d/restic-backup"
 
-RUN_TIME="03:00"
+RUN_TIME=""
 ENABLE_TIMER="no"
 INSTALL_SYSTEMD="yes"
 CONFIG="/etc/restic-backup.env"
 
 usage() {
-    sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while (( $# > 0 )); do
@@ -46,12 +51,63 @@ if [[ "${EUID}" -ne 0 ]]; then
     echo "run as root (sudo ./install.sh)" >&2
     exit 1
 fi
-if [[ ! "${RUN_TIME}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+if [[ -n "${RUN_TIME}" && ! "${RUN_TIME}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
     echo "--time must be HH:MM (24h), got '${RUN_TIME}'" >&2
     exit 2
 fi
 
 say() { printf '==> %s\n' "$*"; }
+
+BACKUP_DIR="/var/backups/restic-backup-install/$(date '+%Y%m%d-%H%M%S')"
+readonly BACKUP_DIR
+WORK="$(mktemp -d)"
+readonly WORK
+trap 'rm -rf "${WORK}"' EXIT
+
+# install_file SRC DST MODE -- install SRC as DST (root:root, MODE)
+# atomically: a run interrupted half-way never leaves a truncated script or
+# unit behind. An existing DST with different content is backed up first.
+install_file() {
+    local src="$1" dst="$2" mode="$3" tmp
+    if [[ -e "${dst}" ]] && cmp -s "${src}" "${dst}"; then
+        chmod "${mode}" "${dst}"
+        return 0
+    fi
+    if [[ -e "${dst}" ]]; then
+        install -d -o root -g root -m 0700 "${BACKUP_DIR}"
+        cp -p -- "${dst}" "${BACKUP_DIR}/"
+        say "Saved the previous ${dst} to ${BACKUP_DIR}/"
+    fi
+    tmp="$(mktemp "$(dirname "${dst}")/.$(basename "${dst}").XXXXXX")"
+    install -o root -g root -m "${mode}" "${src}" "${tmp}"
+    mv -f -- "${tmp}" "${dst}"
+}
+
+# config_is_safe -- the config is executed by bash as root: only source it
+# if it passes the same checks restic-backup.sh applies (root-owned, not
+# group/other-writable, not a symlink, no CRLF).
+config_is_safe() {
+    local perms
+    [[ -f "${CONFIG}" && ! -L "${CONFIG}" ]] || return 1
+    [[ "$(stat -c '%u' "${CONFIG}")" == 0 ]] || return 1
+    perms="$(stat -c '%a' "${CONFIG}")"
+    (( (8#${perms} & 8#022) == 0 )) || return 1
+    ! grep -q $'\r' "${CONFIG}"
+}
+
+# config_get NAME DEFAULT -- value of NAME from the config (DEFAULT if unset,
+# empty, or the config can't be read safely). Unbound variables in the
+# config are tolerated.
+config_get() {
+    (
+        set +eu
+        if config_is_safe; then
+            # shellcheck disable=SC1090
+            source "${CONFIG}" >/dev/null 2>&1
+        fi
+        printf '%s' "${!1:-$2}"
+    )
+}
 
 # ---- Dependencies (report only; package names differ per distro) ---------------
 missing=()
@@ -68,7 +124,7 @@ command -v mail >/dev/null 2>&1 || say "NOTE: no 'mail' command -- email notific
 
 # ---- Script --------------------------------------------------------------------
 say "Installing ${BIN_DST}"
-install -o root -g root -m 0755 "${SRC_DIR}/restic-backup.sh" "${BIN_DST}"
+install_file "${SRC_DIR}/restic-backup.sh" "${BIN_DST}" 0755
 
 # ---- Config + secrets directory ------------------------------------------------
 install -d -o root -g root -m 0700 /etc/restic
@@ -80,16 +136,17 @@ else
 fi
 
 # ---- logrotate -----------------------------------------------------------------
+if ! config_is_safe; then
+    say "WARNING: ${CONFIG} is not root-owned/600 (or is a symlink / has CRLF line endings) -- not reading it;"
+    say "         using defaults for the log path and automount drop-in. Fix it and re-run install.sh."
+fi
+log_file="$(config_get LOG_FILE /var/log/restic-backup.log)"
 if [[ -d /etc/logrotate.d ]]; then
-    log_file="$(
-        # shellcheck disable=SC1090
-        source "${CONFIG}" >/dev/null 2>&1 || true
-        printf '%s' "${LOG_FILE:-/var/log/restic-backup.log}"
-    )"
     say "Installing ${LOGROTATE_DST} (for ${log_file})"
-    sed "s#^/var/log/restic-backup.log {#${log_file} {#" \
-        "${SRC_DIR}/examples/logrotate.conf" > "${LOGROTATE_DST}"
-    chmod 0644 "${LOGROTATE_DST}"
+    # awk + ENVIRON: the path is used literally (no sed metacharacters).
+    LOGF="${log_file}" awk '$0 == "/var/log/restic-backup.log {" { print ENVIRON["LOGF"] " {"; next } { print }' \
+        "${SRC_DIR}/examples/logrotate.conf" > "${WORK}/logrotate"
+    install_file "${WORK}/logrotate" "${LOGROTATE_DST}" 0644
 fi
 
 # ---- systemd -------------------------------------------------------------------
@@ -97,23 +154,34 @@ if [[ "${INSTALL_SYSTEMD}" == "yes" ]]; then
     if ! command -v systemctl >/dev/null 2>&1; then
         say "systemctl not found -- skipping systemd units (use cron, see README.md)"
     else
-        say "Installing systemd units (daily at ${RUN_TIME})"
-        install -o root -g root -m 0644 "${SRC_DIR}/examples/systemd/restic-backup.service" \
-            "${UNIT_DIR}/restic-backup.service"
-        if [[ "${CONFIG}" != "/etc/restic-backup.env" ]]; then
-            sed -i "s|^# Environment=RESTIC_BACKUP_CONFIG=.*|Environment=RESTIC_BACKUP_CONFIG=${CONFIG}|" \
-                "${UNIT_DIR}/restic-backup.service"
+        # Re-running without --time keeps the installed schedule.
+        on_calendar="OnCalendar=*-*-* ${RUN_TIME:-03:00}:00"
+        if [[ -z "${RUN_TIME}" && -f "${UNIT_DIR}/restic-backup.timer" ]] \
+            && existing="$(grep -m1 '^OnCalendar=' "${UNIT_DIR}/restic-backup.timer")"; then
+            on_calendar="${existing}"
         fi
-        sed "s|^OnCalendar=.*|OnCalendar=*-*-* ${RUN_TIME}:00|" \
-            "${SRC_DIR}/examples/systemd/restic-backup.timer" > "${UNIT_DIR}/restic-backup.timer"
-        chmod 0644 "${UNIT_DIR}/restic-backup.timer"
+        say "Installing systemd units (${on_calendar})"
+        cp "${SRC_DIR}/examples/systemd/restic-backup.service" "${WORK}/service"
+        if [[ "${CONFIG}" != "/etc/restic-backup.env" ]]; then
+            # Quoted for systemd (paths with spaces); awk keeps it literal.
+            CFG="${CONFIG}" awk '/^# Environment=RESTIC_BACKUP_CONFIG=/ {
+                    print "Environment=\"RESTIC_BACKUP_CONFIG=" ENVIRON["CFG"] "\""; next } { print }' \
+                "${SRC_DIR}/examples/systemd/restic-backup.service" > "${WORK}/service"
+        fi
+        install_file "${WORK}/service" "${UNIT_DIR}/restic-backup.service" 0644
+        OC="${on_calendar}" awk '/^OnCalendar=/ { print ENVIRON["OC"]; next } { print }' \
+            "${SRC_DIR}/examples/systemd/restic-backup.timer" > "${WORK}/timer"
+        install_file "${WORK}/timer" "${UNIT_DIR}/restic-backup.timer" 0644
 
         # Automount drop-in, generated from path targets with
         # AUTOMOUNT_RECOVER=yes in the config (if it has been edited yet).
         mapfile -t automount_units < <(
+            set +eu
+            config_is_safe || exit 0
             # shellcheck disable=SC1090
-            source "${CONFIG}" >/dev/null 2>&1 || exit 0
-            for name in ${ENABLED_TARGETS:-}; do
+            source "${CONFIG}" >/dev/null 2>&1
+            read -r -a names <<< "${ENABLED_TARGETS:-}"
+            for name in "${names[@]}"; do
                 upper="${name^^}"
                 type_var="TARGET_${upper}_TYPE"; mp_var="TARGET_${upper}_MOUNTPOINT"
                 rec_var="TARGET_${upper}_AUTOMOUNT_RECOVER"
@@ -123,16 +191,24 @@ if [[ "${INSTALL_SYSTEMD}" == "yes" ]]; then
             done
         )
         dropin_dir="${UNIT_DIR}/restic-backup.service.d"
+        dropin="${dropin_dir}/automounts.conf"
+        dropin_header="# Generated by install.sh from ${CONFIG}. Re-run install.sh after changing targets."
         if (( ${#automount_units[@]} > 0 )); then
-            say "Writing ${dropin_dir}/automounts.conf (${automount_units[*]})"
+            say "Writing ${dropin} (${automount_units[*]})"
             install -d -m 0755 "${dropin_dir}"
             {
-                echo "# Generated by install.sh from ${CONFIG}. Re-run install.sh after changing targets."
+                echo "${dropin_header}"
                 echo "[Unit]"
                 echo "Wants=${automount_units[*]}"
                 echo "After=${automount_units[*]}"
-            } > "${dropin_dir}/automounts.conf"
-            chmod 0644 "${dropin_dir}/automounts.conf"
+            } > "${WORK}/automounts.conf"
+            install_file "${WORK}/automounts.conf" "${dropin}" 0644
+        elif [[ -f "${dropin}" ]] && head -n 1 "${dropin}" | grep -q '^# Generated by install.sh'; then
+            # Targets changed: a stale generated drop-in would keep pulling in
+            # automounts that are no longer backup targets.
+            say "Removing stale ${dropin} (no AUTOMOUNT_RECOVER path targets in ${CONFIG} any more)"
+            install -d -o root -g root -m 0700 "${BACKUP_DIR}"
+            mv -f -- "${dropin}" "${BACKUP_DIR}/"
         fi
 
         if ! systemctl daemon-reload; then
@@ -151,7 +227,7 @@ Next steps:
      (root-owned, chmod 600). Save copies of them OFF this machine.
   2. sudo ${BIN_DST} --validate ${CONFIG}
   3. sudo systemctl start restic-backup.service   (or run the script directly)
-     then: sudo tail -n 50 $(printf '%s' "${log_file:-/var/log/restic-backup.log}")
+     then: sudo tail -n 50 ${log_file}
 EOF
 if [[ "${INSTALL_SYSTEMD}" == "yes" && "${ENABLE_TIMER}" != "yes" ]]; then
     echo "  4. sudo systemctl enable --now restic-backup.timer"
