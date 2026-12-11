@@ -194,7 +194,8 @@ test_unmounted_target_refused_others_continue() {
     assert_empty_dir "${T}/targets/nas"
     assert_log "refusing to touch"
     assert_eq "$(snapshot_count "${T}/targets/disk2/repo" "${T}/etc/target.pass")" 1 "disk2 snapshots"
-    assert_mail "FAILED (1 of 4 steps)"
+    assert_mail "FAILED (1 of 5 steps)"
+    assert_log "local retention: SKIPPED (a target failed)"
     assert_notify failure
 }
 
@@ -291,7 +292,7 @@ test_exit3_is_warning_and_retention_runs() {
     assert_rc 0
     assert_log "WARNING: snapshot created"
     assert_log "[local] Retention/prune complete."
-    assert_mail "WARNING (1 of 2 steps)"
+    assert_mail "WARNING (1 of 3 steps)"
     assert_notify warning
 }
 
@@ -404,6 +405,137 @@ test_invalid_target_name() {
     run_backup
     assert_rc 1
     assert_log "invalid target name 'bad-name'"
+}
+
+test_empty_source_refused() {
+    # An unmounted source looks like an empty directory; backing it up would
+    # let retention replace every real snapshot.
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/empty"
+    cfg "BACKUP_SOURCE=(${T}/src ${T}/empty)"
+    run_backup
+    assert_rc 1
+    assert_log "is an empty directory (unmounted?)"
+    assert_eq "$(grep -c '^backup' "${T}/restic-calls.log" 2>/dev/null)" 0 "restic backup calls"
+    assert_log "local retention: SKIPPED (local backup failed)"
+}
+
+test_relative_source_rejected() {
+    new_env "${FUNCNAME[0]}"
+    cfg "BACKUP_SOURCE=src"
+    run_backup
+    assert_rc 1
+    assert_log "must be an absolute path"
+}
+
+test_leading_zero_rejected() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'KEEP_WEEKLY=08'
+    run_backup
+    assert_rc 1
+    assert_log "without leading zeros"
+    [[ ! -e "${T}/local-repo" ]] || fail_check "backup ran anyway"
+}
+
+test_crlf_config_refused() {
+    new_env "${FUNCNAME[0]}"
+    sed -i 's/$/\r/' "${T}/etc/backup.env"
+    run_backup
+    assert_rc 1
+    grep -q "CRLF" "${T}/stdout" || fail_check "no CRLF error"
+    ! compgen -G "${T}/local-repo*" >/dev/null || fail_check "a repo was created"
+}
+
+test_clock_behind_skips_retention() {
+    # Existing snapshot dated one day ahead of "now": the new snapshot would be
+    # the oldest, and keep-daily 1 would delete it immediately.
+    new_env "${FUNCNAME[0]}"
+    cfg 'KEEP_DAILY=1'
+    "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" init -q >/dev/null
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" \
+        backup -q --tag daily --host testhost --time "$(date -d tomorrow '+%Y-%m-%d %H:%M:%S')" "${T}/src" >/dev/null
+    run_backup
+    assert_rc 0
+    assert_log "Retention is SKIPPED"
+    assert_log "snapshot sanity (clock): WARNING"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 2 "local snapshots (none pruned)"
+    assert_notify warning
+}
+
+test_host_drift_warns() {
+    new_env "${FUNCNAME[0]}"
+    "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" init -q >/dev/null
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" \
+        backup -q --tag daily --host oldname "${T}/src" >/dev/null
+    run_backup
+    assert_rc 0
+    assert_log "none for RESTIC_HOST=testhost"
+    assert_notify warning
+}
+
+test_stale_lock_removed() {
+    # A restic killed with SIGKILL leaves its lock; forget --prune would then
+    # fail on every later run.
+    new_env "${FUNCNAME[0]}"
+    cfg 'RETRY_LOCK=1s'
+    "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" init -q >/dev/null
+    ( sleep 30 | RESTIC_CACHE_DIR="${T}/cache" exec "${REAL_RESTIC}" -r "${T}/local-repo" \
+        --password-file "${T}/etc/local.pass" backup -q --stdin >/dev/null 2>&1 ) &
+    local _
+    for _ in $(seq 1 40); do
+        [[ -n "$(ls -A "${T}/local-repo/locks" 2>/dev/null)" ]] && break
+        sleep 0.25
+    done
+    pkill -KILL -f -- "-r ${T}/local-repo --password-file ${T}/etc/local.pass backup -q --stdin"
+    wait 2>/dev/null
+    [[ -n "$(ls -A "${T}/local-repo/locks")" ]] || fail_check "fixture: no stale lock was left"
+    run_backup
+    assert_rc 0
+    assert_log "successfully removed"
+    assert_log "[local] Retention/prune complete."
+}
+
+test_local_retention_waits_for_failed_target() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/targets/nas"
+    cfg 'KEEP_DAILY=1' 'ENABLED_TARGETS="nas"' "TARGET_NAS_TYPE=path" \
+        "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_NAS_MOUNTPOINT=${T}/targets/nas"
+    run_backup; run_backup
+    assert_rc 1
+    assert_eq "$(snapshot_count "${T}/local-repo")" 2 "local snapshots kept while target is down"
+    cfg 'LOCAL_RETENTION_WAITS_FOR_TARGETS=no'
+    run_backup
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots with LOCAL_RETENTION_WAITS_FOR_TARGETS=no"
+}
+
+test_nonempty_dir_without_config_not_initialized() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/targets/repo/data"
+    echo junk > "${T}/targets/repo/stray"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup
+    assert_rc 1
+    assert_log "refusing to initialize over it"
+    [[ ! -e "${T}/targets/repo/config" ]] || fail_check "repo was initialized over existing content"
+    assert_eq "$(grep -c '^init' "${T}/restic-calls.log")" 1 "restic init calls (local only)"
+}
+
+test_notifier_timeout_and_lock_released() {
+    # A hung notifier must not hang the run, and anything it leaves running
+    # must not hold the run lock.
+    new_env "${FUNCNAME[0]}"
+    cfg 'NOTIFY_TIMEOUT=2' "NOTIFY_CMD='(sleep 61 &); sleep 30'"
+    local start end
+    start="$(date +%s)"
+    run_backup
+    end="$(date +%s)"
+    assert_rc 0
+    (( end - start < 25 )) || fail_check "run took $((end - start))s -- notifier not bounded"
+    assert_log "timed out after 2s"
+    flock -n "${T}/run/lock" true || fail_check "run lock still held after exit"
+    pkill -f '^sleep 61$' 2>/dev/null || true
 }
 
 # ---- Runner ---------------------------------------------------------------------------
