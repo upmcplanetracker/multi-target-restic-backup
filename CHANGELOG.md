@@ -22,6 +22,16 @@ silently lose snapshots, crash a run, or make every later run fail.
 - **Temporary `restic check` caches** left behind by killed runs accumulated in the restic cache directory; day-old ones are removed at the start of a run.
 - `restic check` (local and `TARGET_<NAME>_CHECK`) now honours `RETRY_LOCK`.
 
+### Added
+- `RESTORE_TEST_FILE`: after each copy, the file is read back (`restic dump`) from every target's latest snapshot and compared with the local repo's copy (`TARGET_<NAME>_RESTORE_TEST=no` to skip a target). Catches a wrong password file, a damaged target, or foreign snapshots under your tag/host before you need a restore.
+- `SHRINK_GUARD_PERCENT` (default 50): if the new snapshot has that many percent fewer files than its parent (a nested mount went away, a half-mounted share), retention is skipped on every repository for that run, with a warning. The empty-directory check only caught a fully empty source.
+
+### Fixed -- reporting
+- **A config that failed to load** (failing command, unbound variable, syntax error) or lacked a required setting killed the script before notifications existed: nothing was emailed or pinged. Errors are now collected while sourcing (settings above the error still apply) and reported as "backup did not start".
+- **An unwritable `LOG_FILE`** (full disk, bad path) left the report with "(log unavailable)". The report is now built from a per-run log in `TMPDIR`, and the problem is warned about.
+- `HEALTHCHECK_URL` with a query string got the suffix appended after it (`...?rid=1/fail`). The suffix now goes before the query string.
+- Credentials (`AWS_*`, `B2_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`) set in the script's environment or main config reach every target; this is now warned about.
+
 ### Fixed -- install.sh
 - Sourced the config as root without the safety checks the script applies, and under `set -u` (an unbound variable produced a broken logrotate file). It now reads the config only if it is safe, tolerating unbound variables.
 - `LOG_FILE` / `--config` values containing `&`, `#` or `|` corrupted the generated logrotate file / service unit; spaces in `--config` broke `Environment=`. Values are now substituted literally (and quoted for systemd).

@@ -538,6 +538,99 @@ test_notifier_timeout_and_lock_released() {
     pkill -f '^sleep 61$' 2>/dev/null || true
 }
 
+test_config_error_notifies() {
+    # Settings above the error still load, so the failure is emailed.
+    new_env "${FUNCNAME[0]}"
+    cfg 'false' 'if then'
+    run_backup
+    assert_rc 1
+    assert_log "line $(grep -n '^false$' "${T}/etc/backup.env" | cut -d: -f1): false"
+    assert_log "syntax error"
+    assert_mail "FAILED -- backup did not start"
+    [[ ! -e "${T}/local-repo" ]] || fail_check "backup ran anyway"
+}
+
+test_missing_required_notifies() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'LOCAL_REPO='
+    run_backup
+    assert_rc 1
+    assert_log "LOCAL_REPO must be set"
+    assert_mail "FAILED -- backup did not start"
+}
+
+test_restore_test_ok() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "RESTORE_TEST_FILE=${T}/src/b.txt"
+    run_backup
+    assert_log "[t] Restore test OK"
+}
+
+test_restore_test_detects_wrong_target_data() {
+    # The target's newest snapshot holds different content for the test file
+    # (here: a snapshot dated tomorrow) -- what a restore would really give.
+    new_env "${FUNCNAME[0]}"
+    "${REAL_RESTIC}" -r "${T}/targets/repo" --password-file "${T}/etc/target.pass" init -q >/dev/null
+    echo "world" > "${T}/b.real"; echo "tampered" > "${T}/src/b.txt"
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/targets/repo" --password-file "${T}/etc/target.pass" \
+        backup -q --tag daily --host testhost --time "$(date -d tomorrow '+%Y-%m-%d %H:%M:%S')" "${T}/src" >/dev/null
+    mv "${T}/b.real" "${T}/src/b.txt"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/repo" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "RESTORE_TEST_FILE=${T}/src/b.txt"
+    run_backup
+    assert_rc 1
+    assert_log "restore test FAILED"
+}
+
+test_shrink_guard_blocks_retention() {
+    new_env "${FUNCNAME[0]}"
+    local i
+    for i in $(seq 1 10); do echo "$i" > "${T}/src/docs/f${i}"; done
+    cfg 'KEEP_DAILY=1'
+    run_backup
+    rm -f "${T}"/src/docs/f*
+    run_backup
+    assert_rc 0
+    assert_log "Retention is SKIPPED on every repository this run"
+    assert_log "skipping retention this run -- the new snapshot is much smaller"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 2 "local snapshots (none pruned)"
+    assert_notify warning
+}
+
+test_unwritable_log_report_complete() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'LOG_FILE=/proc/restic-backup-test/backup.log'
+    run_backup
+    assert_rc 0
+    grep -qF "[local] Backup complete." "${T}/notify.body" || fail_check "report lacks this run's log lines"
+    grep -qF "is not writable" "${T}/stdout" || fail_check "no unwritable-log warning"
+}
+
+test_healthcheck_query_string() {
+    new_env "${FUNCNAME[0]}"
+    cat > "${T}/bin/curl" <<EOF
+#!/usr/bin/env bash
+cat >/dev/null; echo "\${@: -1}" >> "${T}/curl.log"
+EOF
+    chmod 755 "${T}/bin/curl"
+    cfg "HEALTHCHECK_URL='https://hc.example/abc/?rid=1'"
+    run_backup
+    assert_rc 0
+    assert_eq "$(sed -n 1p "${T}/curl.log")" "https://hc.example/abc/start?rid=1" "start ping URL"
+    assert_eq "$(sed -n 2p "${T}/curl.log")" "https://hc.example/abc?rid=1" "success ping URL"
+}
+
+test_inherited_credentials_warn() {
+    new_env "${FUNCNAME[0]}"
+    env -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID=leak \
+        PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        "${SCRIPT}" "${T}/etc/backup.env" > "${T}/stdout" 2>&1
+    RC=$?
+    assert_rc 0
+    assert_log "AWS_ACCESS_KEY_ID set in the environment or main config"
+}
+
 # ---- Runner ---------------------------------------------------------------------------
 echo "restic-backup.sh tests -- $("${REAL_RESTIC}" version)"
 declare -a TESTS=()
