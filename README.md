@@ -230,3 +230,7 @@ License
 -------
 
 [MIT](LICENSE)
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
