@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.2.0
+
+Boundary hardening, third pass. Every item was reproduced on 2.1.1 and has a
+regression test unless marked (review). See "Upgrading to 2.2" in the README.
+
+### Fixed -- silent data loss
+- **`ENABLED_TARGETS` as a bash array or over several lines used only its first element / line**; the other targets got no copies and the run said OK. Same in `install.sh` (automount drop-in).
+- **A source that is a symlink, written with a trailing slash, was "backed up" as the bare link.** Symlink sources are refused.
+- **`exit` in the config ended the run with that status** (`exit 0`: nothing backed up, no report); in an `ENV_FILE` the target was reported OK without a copy. Both are errors now.
+- **A `source other-file` that failed inside the config was ignored**, so its settings (e.g. `KEEP_*`) fell back to defaults and history was pruned.
+- **Misspelled settings were ignored** (`KEEP_WEEKLEY`, `TARGET_NAS_MOUNTPONT`). Now a warning; retention waits if it is a `KEEP_*`.
+- **`--dry-run` / `--host` in `BACKUP_EXTRA_ARGS`** gave "successful" runs that saved nothing, or snapshots that copy and retention never see. Refused.
+- **A relative `LOCAL_REPO`** was a different, freshly created repository for each working directory. Refused, as are relative `LOCAL_TMP`, `LOG_FILE`, `LOCK_FILE`.
+- **A repository that vanished** (wrong disk at the mount point, emptied bucket) was replaced by a new empty one. Repositories are now remembered in `STATE_DIR/known-repos`, and a missing one is an error.
+- **The shrink guard could be bypassed**: a run killed after saving a shrunken snapshot left the next run nothing to notice, and `--quiet` / `--json` disabled it silently.
+- **Clock check on every repository** right before `forget`, not only on the local one: a future-dated snapshot left on a target could get the newest real one deleted. Timestamps that `date` can't parse are now a warning instead of "clock OK".
+- **The same repository as two targets, or as target and `LOCAL_REPO`**, was pruned under two policies. Refused.
+
+### Fixed -- failing or duplicated work
+- **A killed `prune` or `check` blocked every later run.** Its exclusive lock made the "does it open?" probe fail (exit 11) before `restic unlock` was reached. The probe takes no lock now.
+- **Snapshots a target had already pruned were uploaded and pruned again on every run** when its retention is shorter than the local one. Only what the target's retention would keep is copied.
+- **SIGTERM to the script alone** (`docker stop`, `kill`) waited for restic to finish, usually until SIGKILL, with no report. It now stops restic and reports at once.
+- **A run killed outright (SIGKILL, OOM, power loss) was never mentioned.** The next run warns about it.
+- **A closed stdout** (`restic-backup.sh | head`, dropped SSH session) killed restic in mid-backup.
+- **Repositories and `LOCAL_TMP` inside a source were backed up into themselves.** Excluded automatically.
+- Any exit the script had not reported yet (e.g. an unbound variable) is reported. (review)
+- `RESTIC_REPOSITORY_FILE`, `RESTIC_PASSWORD_COMMAND` etc. left in the environment made every restic call fail. Ignored.
+
+### Fixed -- other
+- `chmod 700` was applied to an existing `LOCAL_TMP`; with `/tmp` or `/var/tmp` that breaks the whole system. Only a directory the script creates gets that mode.
+- Unwritable `LOG_FILE` and `MAIL_TO` without `mail` were only logged; they now make the result a warning.
+- Service unit: `TimeoutStopSec=6min` (the default 90 s could cut off the "interrupted" report) and `StateDirectory=`. (review)
+- `install.sh`: an interrupted first install could leave a truncated config that was then kept forever (review); only the first of several `OnCalendar=` lines was kept; a `LOG_FILE` with spaces gave a wrong logrotate config.
+
+### Added
+- `REQUIRED_MOUNTS`, `STATE_DIR`.
+- CI (shellcheck; tests on restic 0.17.0 and 0.20.0, Ubuntu 24.04 and 26.04; `install.sh` under systemd) and Dependabot for the CI actions.
+
 ## 2.1.0
 
 Boundary hardening: inputs, clocks, interrupted runs and installs that could

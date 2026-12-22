@@ -74,7 +74,7 @@ Use whichever copy survived: the local disk if only the OS died, otherwise a NAS
    ```
    If the new machine has a **different hostname**, set `RESTIC_HOST` in the config to the old one first: copies and retention only touch snapshots of `RESTIC_HOST`, so otherwise the old history is never pruned (the run warns about this).
 
-   If the local repository was lost but a target survived, `--validate` reports the local repo as missing and the next run creates a fresh one. Its snapshots then flow to the targets as usual; the targets keep their history. A repository directory that exists but has no restic `config` (e.g. a half-copied repo) is never initialized over — clear it or point `LOCAL_REPO` elsewhere.
+   If the local repository was lost but a target survived, `--validate` reports the local repo as missing and the next run creates a fresh one. (On the *same* machine, first delete the repo's line from `/var/lib/restic-backup/known-repos`: a repository that vanished is otherwise never replaced silently.) Its snapshots then flow to the targets as usual; the targets keep their history. A repository directory that exists but has no restic `config` (e.g. a half-copied repo) is never initialized over — clear it or point `LOCAL_REPO` elsewhere.
 6. **Run once and enable the timer:**
    ```bash
    sudo systemctl start restic-backup.service && sudo tail -n 40 /var/log/restic-backup.log

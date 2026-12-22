@@ -12,12 +12,13 @@
 #   sudo tests/run-tests.sh                      # uses `restic` from PATH
 #   sudo RESTIC=/path/to/restic tests/run-tests.sh
 #   sudo tests/run-tests.sh test_name ...        # run selected tests only
+#   sudo SCRIPT=/other/restic-backup.sh tests/run-tests.sh   # e.g. an old version
 
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
-readonly SCRIPT="${REPO_ROOT}/restic-backup.sh"
+readonly SCRIPT="${SCRIPT:-${REPO_ROOT}/restic-backup.sh}"
 readonly REAL_RESTIC="${RESTIC:-$(command -v restic || true)}"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -71,7 +72,7 @@ sub=""
 for a in "\$@"; do case "\$a" in backup|copy|forget|check|init|cat) sub="\$a"; break;; esac; done
 echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
 if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
-if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30; fi
+if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30 & echo \$! > "${T}/sleep.pid"; wait; fi
 exec "${REAL_RESTIC}" "\$@"
 EOF
     chmod 755 "${T}/bin/mail" "${T}/bin/restic"
@@ -83,6 +84,7 @@ LOCAL_PASSWORD_FILE=${T}/etc/local.pass
 LOCAL_TMP=${T}/tmp
 LOCK_FILE=${T}/run/lock
 LOG_FILE=${T}/log/backup.log
+STATE_DIR=${T}/state
 RESTIC_BIN=${T}/bin/restic
 RESTIC_HOST=testhost
 MAIL_TO=test@example.com
@@ -117,6 +119,45 @@ run_backup() {
     RC=$?
 }
 
+# add_target NAME [LINE...] -- enable path target NAME ($T/targets/NAME).
+add_target() {
+    local n="${1^^}"
+    cfg "ENABLED_TARGETS=\"$1\"" "TARGET_${n}_TYPE=path" "TARGET_${n}_REPO=${T}/targets/$1" \
+        "TARGET_${n}_PASSWORD_FILE=${T}/etc/target.pass" "${@:2}"
+}
+
+# local_restic ARGS... / target_restic NAME ARGS... -- plain restic.
+local_restic() {
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" "$@"
+}
+target_restic() {
+    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/targets/$1" --password-file "${T}/etc/target.pass" "${@:2}"
+}
+
+# start_until_check -- start a run in the background that hangs in the local
+# check; returns once it is there. Sets BG_PID.
+start_until_check() {
+    local _
+    touch "${T}/slow_check"
+    PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        "${SCRIPT}" "${T}/etc/backup.env" > "${T}/stdout" 2>&1 < /dev/null &
+    BG_PID=$!
+    for _ in {1..240}; do
+        grep -q '^check' "${T}/restic-calls.log" 2>/dev/null && break
+        sleep 0.25
+    done
+    sleep 0.5
+}
+
+# kill_run -- SIGKILL everything belonging to this test's run (power loss).
+kill_run() {
+    pkill -KILL -f -- "${T}/etc/backup.env"
+    pkill -KILL -f -- "${T}/bin/restic"
+    kill -KILL "$(cat "${T}/sleep.pid")" 2>/dev/null
+    wait 2>/dev/null
+    rm -f "${T}/slow_check"
+}
+
 # snapshot_count REPO [PASSWORD_FILE]
 snapshot_count() {
     RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "$1" --password-file "${2:-${T}/etc/local.pass}" \
@@ -132,7 +173,7 @@ fail_check() {
 assert_rc()        { [[ "${RC}" -eq "$1" ]] || fail_check "exit code ${RC}, expected $1"; }
 assert_log()       { grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || grep -qF -- "$1" "${T}/stdout" || fail_check "log lacks: $1"; }
 assert_no_log()    { ! grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || fail_check "log unexpectedly has: $1"; }
-assert_mail()      { grep '^SUBJECT: ' "${T}/mail.out" 2>/dev/null | grep -qF -- "$1" || fail_check "no mail with subject containing: $1"; }
+assert_mail()      { grep -qF -- "$1" < <(grep '^SUBJECT: ' "${T}/mail.out" 2>/dev/null) || fail_check "no mail with subject containing: $1"; }
 assert_no_mail()   { [[ ! -s "${T}/mail.out" ]] || fail_check "unexpected mail: $(grep SUBJECT "${T}/mail.out" | head -1)"; }
 assert_notify()    { grep -q "^$1|" "${T}/notify.log" 2>/dev/null || fail_check "NOTIFY_CMD not called with status $1"; }
 assert_empty_dir() { [[ -z "$(ls -A "$1" 2>/dev/null)" ]] || fail_check "$1 is not empty"; }
@@ -156,8 +197,7 @@ test_multiple_sources_array() {
     cfg "BACKUP_SOURCE=(${T}/src ${T}/src2)"
     run_backup
     assert_rc 0
-    RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/local-repo" --password-file "${T}/etc/local.pass" \
-        ls latest 2>/dev/null | grep -q "/src2/x" || fail_check "second source not in snapshot"
+    grep -q "/src2/x" < <(local_restic ls latest 2>/dev/null) || fail_check "second source not in snapshot"
 }
 
 test_path_target_mounted_copies_with_chunker() {
@@ -629,6 +669,328 @@ test_inherited_credentials_warn() {
     RC=$?
     assert_rc 0
     assert_log "AWS_ACCESS_KEY_ID set in the environment or main config"
+}
+
+test_stale_exclusive_lock_removed() {
+    # A killed `check` or prune leaves an EXCLUSIVE lock, on which the probe
+    # (`cat config`) failed before `unlock` was ever reached.
+    new_env "${FUNCNAME[0]}"
+    cfg 'RETRY_LOCK=1s'
+    run_backup
+    local _ pid
+    for _ in {1..40}; do
+        local_restic check --read-data >/dev/null 2>&1 &
+        pid=$!
+        for _ in {1..400}; do [[ -n "$(ls -A "${T}/local-repo/locks")" ]] && break; sleep 0.005; done
+        pkill -KILL -f -- "-r ${T}/local-repo --password-file ${T}/etc/local.pass check --read-data"
+        wait "${pid}" 2>/dev/null
+        [[ -n "$(ls -A "${T}/local-repo/locks")" ]] && break
+    done
+    [[ -n "$(ls -A "${T}/local-repo/locks")" ]] || fail_check "fixture: no stale lock was left"
+    run_backup
+    assert_rc 0
+    assert_log "successfully removed"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 2 "local snapshots"
+}
+
+test_enabled_targets_array_and_multiline() {
+    local form
+    for form in 'ENABLED_TARGETS=(one two)' $'ENABLED_TARGETS="one\n  two"'; do
+        new_env "${FUNCNAME[0]}"
+        rm -rf "${T}/targets" "${T}/state" "${T}/local-repo"
+        add_target one; add_target two
+        cfg "${form}"
+        run_backup
+        assert_rc 0
+        assert_eq "$(snapshot_count "${T}/targets/one" "${T}/etc/target.pass")" 1 "target one: ${form}"
+        assert_eq "$(snapshot_count "${T}/targets/two" "${T}/etc/target.pass")" 1 "target two: ${form}"
+    done
+}
+
+test_copy_skips_snapshots_target_would_prune() {
+    # Local keeps 30 dailies, the target 2 (+ 3 monthlies): the others must
+    # not be uploaded and pruned again on every run.
+    new_env "${FUNCNAME[0]}"
+    add_target t 'KEEP_DAILY=30' 'TARGET_T_KEEP_DAILY=2' 'TARGET_T_KEEP_MONTHLY=3'
+    local_restic init -q >/dev/null
+    local d before after
+    for d in 9 8 7 6 5 4 3 2 1; do
+        echo "${d}" > "${T}/src/changing"
+        local_restic backup -q --tag daily --host testhost --time "$(date -d "${d} days ago" '+%Y-%m-%d %H:%M:%S')" "${T}/src" >/dev/null
+    done
+    run_backup
+    assert_rc 0
+    before="$(target_restic t snapshots --json | grep -o '"time":"[^"]*"' | sort)"
+    (( $(wc -l <<< "${before}") >= 2 )) || fail_check "target has too few snapshots"
+    : > "${T}/log/backup.log"
+    run_backup
+    assert_rc 0
+    assert_eq "$(grep -cE '^snapshot [0-9a-f]+ saved' <(sed -n '/Copying snapshots/,/Copy complete/p' "${T}/log/backup.log"))" 1 "snapshots copied by 2nd run"
+    after="$(target_restic t snapshots --json | grep -o '"time":"[^"]*"' | sort)"
+    assert_eq "$(wc -l <<< "${after}")" "$(wc -l <<< "${before}")" "target snapshots"
+    # The target ends up with what `forget` on the full history would keep.
+    assert_eq "$(snapshot_count "${T}/local-repo")" 10 "local snapshots"
+}
+
+test_failing_source_line_in_config_reported() {
+    # `source common.env` failing meant its KEEP_* silently became defaults.
+    new_env "${FUNCNAME[0]}"
+    cfg "source ${T}/etc/common.env"
+    run_backup
+    assert_rc 1
+    assert_log "source ${T}/etc/common.env"
+    assert_mail "FAILED -- backup did not start"
+}
+
+test_exit_in_config_is_an_error() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'exit 0'
+    run_backup
+    assert_rc 1
+    assert_log "calls 'exit 0'"
+    assert_mail "FAILED -- backup did not start"
+}
+
+test_exit_in_env_file_is_an_error() {
+    # Used to end the target's subshell with status 0: "target t: OK".
+    new_env "${FUNCNAME[0]}"
+    echo 'exit 0' > "${T}/etc/t.env"; chmod 600 "${T}/etc/t.env"
+    add_target t 'TARGET_T_TYPE=url' "TARGET_T_ENV_FILE=${T}/etc/t.env"
+    run_backup
+    assert_rc 1
+    assert_log "target t: FAILED"
+}
+
+test_misspelled_setting_warns_and_holds_retention() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'KEEP_DAILY=1' 'KEEP_WEEKLEY=5' 'MY_OWN_VAR=x' 'RESTIC_COMPRESSION=auto'
+    run_backup; run_backup
+    assert_rc 0
+    assert_log "sets KEEP_WEEKLEY, which is not a setting"
+    assert_no_log "MY_OWN_VAR"
+    assert_no_log "RESTIC_COMPRESSION"
+    assert_notify warning
+    assert_eq "$(snapshot_count "${T}/local-repo")" 2 "local snapshots (none pruned)"
+}
+
+test_target_setting_names() {
+    # Unknown key of an enabled target: warned. Keys of a disabled target
+    # whose name merely starts the same: fine.
+    new_env "${FUNCNAME[0]}"
+    add_target nas "TARGET_NAS_MOUNTPONT=/mnt" "TARGET_NAS_OLD_TYPE=path" "TARGET_NAS_OLD_REPO=/x"
+    run_backup
+    assert_rc 0
+    assert_log "sets TARGET_NAS_MOUNTPONT, which"
+    assert_no_log "sets TARGET_NAS_OLD"
+}
+
+test_extra_args_that_break_backups_refused() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'BACKUP_EXTRA_ARGS=(--dry-run)'
+    run_backup
+    assert_rc 1
+    assert_log "without saving anything"
+    cfg 'BACKUP_EXTRA_ARGS=(--host other)'
+    run_backup
+    assert_rc 1
+    assert_log "set that instead"
+}
+
+test_relative_paths_refused() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'LOCAL_REPO=rel-repo'
+    ( cd "${T}/run" && run_backup; exit "${RC}" ); RC=$?
+    assert_rc 1
+    [[ ! -e "${T}/run/rel-repo" ]] || fail_check "a repository was created in the working directory"
+}
+
+test_same_repo_twice_refused() {
+    new_env "${FUNCNAME[0]}"
+    add_target t "TARGET_T_REPO=${T}/targets/../local-repo" "TARGET_T_PASSWORD_FILE=${T}/etc/local.pass"
+    run_backup
+    assert_rc 1
+    assert_log "is already used by LOCAL_REPO"
+}
+
+test_symlink_source_refused() {
+    # With a trailing slash restic "succeeded" and stored only the link.
+    new_env "${FUNCNAME[0]}"
+    mv "${T}/src" "${T}/real"; ln -s "${T}/real" "${T}/src"
+    cfg "BACKUP_SOURCE=${T}/src/"
+    run_backup
+    assert_rc 1
+    assert_log "is a symlink"
+    assert_log "Use ${T}/real"
+}
+
+test_local_tmp_mode_untouched() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -m 1777 "${T}/tmp"
+    run_backup
+    assert_rc 0
+    assert_eq "$(stat -c %a "${T}/tmp")" 1777 "mode of an existing LOCAL_TMP"
+    assert_empty_dir "${T}/tmp"
+}
+
+test_own_repos_excluded_from_backup() {
+    new_env "${FUNCNAME[0]}"
+    add_target t "LOCAL_REPO=${T}/src/re[po]" "TARGET_T_REPO=${T}/src/docs/target-repo"
+    run_backup; run_backup
+    assert_rc 0
+    local listing
+    listing="$(RESTIC_CACHE_DIR="${T}/cache" "${REAL_RESTIC}" -r "${T}/src/re[po]" --password-file "${T}/etc/local.pass" ls latest)"
+    grep -qF "/src/docs/a.txt" <<< "${listing}" || fail_check "source files missing"
+    ! grep -qE 'src/re\[po\]|target-repo' <<< "${listing}" || fail_check "a repository was backed up into itself"
+}
+
+test_required_mount_missing_refused() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/src/share"
+    cfg "REQUIRED_MOUNTS=(${T}/src/share)"
+    run_backup
+    assert_rc 1
+    assert_log "(REQUIRED_MOUNTS) is not mounted"
+    mount_tmpfs "${T}/src/share"
+    run_backup
+    assert_rc 0
+}
+
+test_killed_run_reported_by_next() {
+    new_env "${FUNCNAME[0]}"
+    start_until_check
+    kill_run
+    run_backup
+    assert_rc 0
+    assert_log "was killed before it could report"
+    assert_mail "WARNING"
+    : > "${T}/notify.log"
+    run_backup
+    assert_notify success
+}
+
+test_shrink_warning_survives_killed_run() {
+    # Run 2 sees the shrink and is killed before reporting. Run 3 compares
+    # with run 2's snapshot, sees nothing odd, and must still not prune.
+    new_env "${FUNCNAME[0]}"
+    local i
+    for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
+    cfg 'KEEP_DAILY=1'
+    run_backup
+    rm -f "${T}"/src/docs/f* "${T}/restic-calls.log"
+    start_until_check
+    kill_run
+    run_backup
+    assert_rc 0
+    assert_log "an interrupted run found: snapshot"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 3 "local snapshots (none pruned)"
+    run_backup
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes once reported"
+}
+
+test_vanished_repo_not_recreated() {
+    # E.g. the wrong disk mounted at the right place.
+    new_env "${FUNCNAME[0]}"
+    add_target t
+    run_backup
+    rm -rf "${T}/targets/t"
+    run_backup
+    assert_rc 1
+    assert_log "refusing to create a new one"
+    [[ ! -e "${T}/targets/t" ]] || fail_check "a new repository was created"
+    run_backup --validate
+    assert_rc 1
+    sed -i '\#/targets/t$#d' "${T}/state/known-repos"
+    run_backup
+    assert_rc 0
+}
+
+test_unwritable_state_dir_only_warns() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'STATE_DIR=/proc/restic-backup-test'
+    run_backup
+    assert_rc 0
+    assert_log "STATE_DIR /proc/restic-backup-test is not writable"
+    assert_notify warning
+}
+
+test_sigterm_to_script_only() {
+    # `docker stop` / `kill PID`: only the script gets the signal.
+    new_env "${FUNCNAME[0]}"
+    start_until_check
+    local start; start="$(date +%s)"
+    kill -TERM "${BG_PID}"
+    wait "${BG_PID}"; RC=$?
+    assert_rc 143
+    (( $(date +%s) - start < 15 )) || fail_check "took $(( $(date +%s) - start ))s to react"
+    assert_mail "FAILED -- interrupted (SIGTERM)"
+    assert_eq "$(grep -c '^SUBJECT' "${T}/mail.out")" 1 "reports sent"
+    ! pgrep -f -- "${T}/bin/restic" >/dev/null || fail_check "restic still running"
+    flock -n "${T}/run/lock" true || fail_check "run lock still held"
+    rm -f "${T}/slow_check"
+    run_backup
+    assert_no_log "was killed before it could report"
+}
+
+test_closed_stdout_does_not_kill_backup() {
+    new_env "${FUNCNAME[0]}"
+    ( run_backup_to_closed_pipe; echo "${RC}" > "${T}/rc" ) | true
+    RC="$(cat "${T}/rc")"
+    assert_rc 0
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots"
+}
+run_backup_to_closed_pipe() {
+    sleep 0.5
+    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        "${SCRIPT}" "${T}/etc/backup.env" 2>/dev/null
+    RC=$?
+}
+
+test_quiet_restic_disables_guard_loudly() {
+    new_env "${FUNCNAME[0]}"
+    cfg 'BACKUP_EXTRA_ARGS=(--quiet)'
+    run_backup
+    assert_rc 0
+    assert_log "the shrink guard could not run"
+    assert_notify warning
+}
+
+test_future_snapshot_on_target_only() {
+    # The local repo is clean, the target is not: keep-daily 1 would keep the
+    # future snapshot and delete the one just copied.
+    new_env "${FUNCNAME[0]}"
+    add_target t 'KEEP_DAILY=1'
+    target_restic t init -q >/dev/null
+    target_restic t backup -q --tag daily --host testhost --time "$(date -d '2 days' '+%Y-%m-%d %H:%M:%S')" "${T}/src" >/dev/null
+    run_backup
+    assert_rc 0
+    assert_log "holds a snapshot from the future"
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots (new one kept)"
+    assert_notify warning
+}
+
+test_unparseable_snapshot_times_warn() {
+    # A `date` that can't parse restic's timestamps must not turn the clock
+    # checks into silent no-ops.
+    new_env "${FUNCNAME[0]}"
+    run_backup
+    cat > "${T}/bin/date" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == -d && "$2" != @* ]] && { echo "date: invalid date" >&2; exit 1; }
+exec /usr/bin/date "$@"
+EOF
+    chmod 755 "${T}/bin/date"
+    run_backup
+    assert_rc 0
+    assert_log "snapshot timestamps could not be read"
+    assert_notify warning
+}
+
+test_conflicting_restic_env_ignored() {
+    new_env "${FUNCNAME[0]}"
+    export RESTIC_PASSWORD_COMMAND='echo x' RESTIC_REPOSITORY_FILE=/nope
+    run_backup
+    unset RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY_FILE
+    assert_rc 0
 }
 
 # ---- Runner ---------------------------------------------------------------------------
