@@ -75,7 +75,8 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `LOCAL_TMP` | `/tmp` | restic temp space |
 | `EXCLUDE_FILE` | — | restic exclude patterns |
 | `ONE_FILE_SYSTEM` | `yes` | `--one-file-system` |
-| `BACKUP_EXTRA_ARGS` | — | Array of extra `restic backup` flags |
+| `BACKUP_EXTRA_ARGS` | — | Array of extra `restic backup` flags (`--dry-run` and `--host` are refused) |
+| `REQUIRED_MOUNTS` | — | Array of mount points the source data lives on; the backup is refused unless all are really mounted |
 | `RESTIC_TAG` / `RESTIC_HOST` | `daily` / `uname -n` | Snapshot tag and host; retention and copies are scoped to these. Set `RESTIC_HOST` explicitly if the hostname can change (containers, reinstalls) |
 | `KEEP_DAILY` `KEEP_WEEKLY` `KEEP_MONTHLY` `KEEP_YEARLY` | `7` `0` `0` `0` | Retention; `0` = off for that tier, all `0` = never forget/prune |
 | `AUTO_INIT` | `yes` | Create a repo when restic reports none exists. `no` = report instead |
@@ -84,11 +85,12 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `LOCAL_RETENTION_WAITS_FOR_TARGETS` | `yes` | Skip local `forget --prune` in a run where any target failed, so a target that is down longer than the local retention window still gets every snapshot when it comes back. `no` = always prune |
 | `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
 | `CHECK_READ_DATA_SUBSET` | — | e.g. `5%`: also verify that share of the local repo's data each run |
+| `STATE_DIR` | `/var/lib/restic-backup` | A few small files that let a run notice that the previous one was killed or that a known repository vanished. Must survive reboots / container restarts (use a volume) |
 | `LOG_FILE` / `LOCK_FILE` | `/var/log/restic-backup.log` / `/run/restic-backup.lock` | |
 
 ### Targets
 
-`ENABLED_TARGETS="nas offsite"` lists targets in run order; each needs a `TARGET_<NAME>_*` block (name uppercased).
+`ENABLED_TARGETS="nas offsite"` (or a bash array) lists targets in run order; each needs a `TARGET_<NAME>_*` block (name uppercased).
 
 | Variable | Types | Description |
 |---|---|---|
@@ -122,7 +124,7 @@ How a run works
 1. **Preflight** — config, permissions, restic version, mounts, lock. Anything wrong here means nothing can run: you're notified and it stops. That includes a config that fails to load (a typo, a failing command, a syntax error): the settings above the error still apply, so the failure is emailed/pinged.
 2. **Snapshot sanity** (read-only) — if the newest existing snapshot is newer than the system clock (booted before NTP sync, dead RTC battery), retention is skipped on every repository this run, because `forget` would delete the snapshot being taken. If the tag only has snapshots under another hostname, you get a warning (see `RESTIC_HOST`).
 3. **Local backup.** Refused if a source is an empty directory (almost always an unmounted disk or share). If the new snapshot has far fewer files than its parent (`SHRINK_GUARD_PERCENT`), retention is skipped on every repo this run.
-4. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
+4. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` (only the snapshots this target's retention would keep) → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
 5. **Local retention** (`forget --prune`) — after the targets, and skipped if the local backup or (with `LOCAL_RETENTION_WAITS_FOR_TARGETS=yes`) any target failed.
 6. **`restic check`** of the local repo.
 7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures.
@@ -132,7 +134,8 @@ Exit status: `0` success or warnings only, `1` failure, `128+N` if stopped by si
 ### Interrupted runs, retries and repository creation
 
 * restic's backup, copy and prune are crash-safe: after a power loss, `SIGKILL` or container restart, the next run simply redoes the work (deduplicated, so it's cheap). Stale restic locks left by a killed run are removed automatically (`restic unlock`, which only removes locks whose process is gone or that are older than 30 minutes).
-* A repository is only created when restic reports none exists — and even then not if the directory already has content (an interrupted `init`, a deleted `config`, a wrong path), not if the target's mount vanished since it was checked, and not if a remote backend's "not found" doesn't repeat a few seconds later. A new `path` target repo created on the root filesystem without a `MOUNTPOINT` (an unplugged USB disk) is reported as a warning.
+* A run that is killed outright can't report anything; the next one does (as a warning). When stopped with SIGTERM — also if only the script gets it, as with `docker stop` — restic is stopped too and the interruption is reported right away. Allow the container a stop timeout of about 5 minutes if your mail server can be slow.
+* A repository is only created when restic reports none exists — and even then not if one was there on an earlier run (wrong disk, emptied bucket), not if the directory already has content (an interrupted `init`, a deleted `config`, a wrong path), not if the target's mount vanished since it was checked, and not if a remote backend's "not found" doesn't repeat a few seconds later. A new `path` target repo created on the root filesystem without a `MOUNTPOINT` (an unplugged USB disk) is reported as a warning.
 * Retention day/week boundaries use the machine's local time zone. Keep `TZ` stable (set it explicitly in containers); log lines carry the UTC offset.
 
 ### Mount recovery (`AUTOMOUNT_RECOVER=yes`)
@@ -200,6 +203,9 @@ Troubleshooting
 * **"the newest snapshot (...) is newer than the system clock"** — fix the clock (`timedatectl`). If the clock was right and that snapshot's time is wrong, `restic forget <id>` it. Retention resumes on the next run.
 * **"snapshots only for host(s) X, none for RESTIC_HOST=Y"** — the hostname changed. Set `RESTIC_HOST=X` in the config to continue the old history. Expected once if several machines deliberately share one local repo.
 * **"exists and is not empty, but restic finds no repository config in it"** — look inside: a half-finished `init` (delete the directory), or the wrong `REPO` path.
+* **"there was a repository at ... on an earlier run and now there is none"** — check that the right disk or bucket is there. If you removed the repository on purpose, delete its line from `/var/lib/restic-backup/known-repos`.
+* **"... is not a setting (misspelled?)"** — fix the name. If it is a helper variable of your own, give it a name without a reserved prefix (`KEEP_`, `LOCAL_`, `TARGET_`, ...).
+* **"the previous run (started ...) was killed before it could report"** — look for an out-of-memory kill, power loss or container restart at that time (`journalctl -k`). If that was the systemd timeout, raise `TimeoutStartSec`.
 * **"local retention: SKIPPED (a target failed)"** — by design (`LOCAL_RETENTION_WAITS_FOR_TARGETS`); the local repo grows until the target is fixed.
 
 Upgrading from v1
@@ -213,6 +219,14 @@ v1 configs keep working, with these changes (details in [CHANGELOG.md](CHANGELOG
 * Copies and retention are scoped to `RESTIC_HOST` as well as `RESTIC_TAG`.
 * Email subjects include the hostname by default (`MAIL_SUBJECT_TAG`).
 
+### Upgrading to 2.2
+
+Re-run `sudo ./install.sh`: the service unit gains `StateDirectory=` and `TimeoutStopSec=`. (If you only copy the script and use `ProtectSystem=strict`, every run warns that `STATE_DIR` isn't writable.) Runs may now be refused or warn where they used to look fine:
+
+* **Refused:** a source that is a symlink, a relative `LOCAL_REPO`, two uses of the same repository, `--dry-run` / `--host` in `BACKUP_EXTRA_ARGS`, `exit` or a failing `source` in the config, and a repository that existed earlier but is gone.
+* **Warning:** unknown setting names (retention waits if it is a `KEEP_*`), an unwritable `LOG_FILE`, `MAIL_TO` without a `mail` command, `--quiet` / `--json` in `BACKUP_EXTRA_ARGS` (they blind the shrink guard).
+* Repositories and `LOCAL_TMP` inside a source are now excluded automatically. If they were being backed up, the first run may trip `SHRINK_GUARD_PERCENT` once.
+
 ### Upgrading to 2.1
 
 No config changes are required. `SHRINK_GUARD_PERCENT` (on by default) and `RESTORE_TEST_FILE` (off until set) are new. Behaviour changes worth knowing (details in [CHANGELOG.md](CHANGELOG.md)):
@@ -224,7 +238,7 @@ No config changes are required. `SHRINK_GUARD_PERCENT` (on by default) and `REST
 Tests
 -----
 
-`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (40 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck and the tests on the oldest supported restic.
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (65 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
 
 License
 -------

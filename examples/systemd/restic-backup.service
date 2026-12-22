@@ -24,6 +24,11 @@ ExecStart=/usr/local/sbin/restic-backup.sh
 CacheDirectory=restic
 Environment=RESTIC_CACHE_DIR=/var/cache/restic
 
+# STATE_DIR (/var/lib/restic-backup): lets a run notice that the previous one
+# was killed without reporting, or that a known repository has vanished.
+StateDirectory=restic-backup
+StateDirectoryMode=0700
+
 # The script writes everything to LOG_FILE; keep stdout out of the journal
 # to avoid a duplicate copy, but keep stderr so a crash before logging
 # starts is still visible in `journalctl -u restic-backup`.
@@ -33,6 +38,10 @@ StandardError=journal
 # A hung NFS server would otherwise block forever. On timeout systemd
 # sends SIGTERM and the script reports the run as interrupted.
 TimeoutStartSec=8h
+# Time for that report after SIGTERM: up to 10 s for restic to clean up, then
+# mail and NOTIFY_CMD (NOTIFY_TIMEOUT, 120 s each) and the healthcheck ping.
+# With the default 90 s a slow mail server would mean SIGKILL and no report.
+TimeoutStopSec=6min
 
 # Be gentle with the rest of the machine.
 Nice=10
