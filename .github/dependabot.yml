@@ -1,0 +1,14 @@
+# The project has no package dependencies; the only thing to keep current is
+# the actions used by CI. The restic versions in ci.yml are bumped by hand
+# (Dependabot can't track release binaries).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]

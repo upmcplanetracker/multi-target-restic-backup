@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"   # weekly: catches breakage from new runner images
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck --version && shellcheck restic-backup.sh install.sh tests/*.sh
+      - name: Syntax check with the oldest supported bash
+        run: |
+          for f in restic-backup.sh install.sh; do
+            docker run --rm -v "$PWD:/src:ro" bash:4.4 bash -n "/src/$f"
+          done
+
+  test:
+    name: test (restic ${{ matrix.restic }}, ${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported restic.
+          - image: ubuntu:24.04
+            restic: 0.17.0
+            sha256: fec7ade9f12c30bd6323568dbb0f81a3f98a3c86acc8161590235c0f18194022
+          - image: ubuntu:24.04
+            restic: 0.20.0
+            sha256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+          # Rust coreutils (uutils) instead of GNU: tee -p, date -d, sort -V,
+          # realpath -ms, stat and timeout all matter to the script.
+          - image: ubuntu:26.04
+            restic: 0.20.0
+            sha256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged   # the tests mount tmpfs
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
+            bzip2 ca-certificates curl procps util-linux
+          tee --version | head -n 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install restic
+        env:
+          VERSION: ${{ matrix.restic }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          curl -fsSL --retry 3 -o /tmp/restic.bz2 \
+            "https://github.com/restic/restic/releases/download/v${VERSION}/restic_${VERSION}_linux_amd64.bz2"
+          echo "${SHA256}  /tmp/restic.bz2" | sha256sum -c -
+          bunzip2 /tmp/restic.bz2
+          install -m 755 /tmp/restic /usr/local/bin/restic
+      - name: Integration tests
+        run: tests/run-tests.sh
+
+  install:
+    name: install.sh under systemd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install restic
+        env:
+          VERSION: 0.20.0
+          SHA256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+        run: |
+          curl -fsSL --retry 3 -o /tmp/restic.bz2 \
+            "https://github.com/restic/restic/releases/download/v${VERSION}/restic_${VERSION}_linux_amd64.bz2"
+          echo "${SHA256}  /tmp/restic.bz2" | sha256sum -c -
+          bunzip2 /tmp/restic.bz2
+          sudo install -m 755 /tmp/restic /usr/local/bin/restic
+      - name: Install, re-install, and run the service
+        run: sudo tests/install-smoke.sh --modify-this-system
