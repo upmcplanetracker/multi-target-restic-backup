@@ -244,7 +244,7 @@ No config changes are required. `SHRINK_GUARD_PERCENT` (on by default) and `REST
 Tests
 -----
 
-`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (75 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (77 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
 
 License
 -------

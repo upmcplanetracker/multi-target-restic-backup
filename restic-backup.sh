@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.0"
+readonly SCRIPT_VERSION="2.3.1"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -340,6 +340,10 @@ PREFLIGHT_WARNED="no"
 # "yes" once this run has been reported (see on_exit).
 REPORTED="no"
 # PID of the module subshell currently running (see run_module).
+# Temp dir on another disk while the local one is full (see use_spare_tmp).
+SPARE_TMP=""
+# Extra options for `forget --prune`.
+declare -a PRUNE_ARGS=()
 MODULE_PID=""
 # STATE_DIR files, set by state_init when STATE_DIR is usable.
 STATE_RUNNING=""   # exists while a run is in progress
@@ -641,6 +645,7 @@ $(log_tail 40)"
     # Reported, so the next run need not mention it.
     [[ -n "${STATE_RUNNING}" ]] && rm -f -- "${STATE_RUNNING}"
     [[ -n "${RUN_LOG}" ]] && rm -f -- "${RUN_LOG}" "${RUN_LOG}.backup"
+    [[ -n "${SPARE_TMP}" ]] && rm -rf -- "${SPARE_TMP}"
     exit "${status}"
 }
 
@@ -914,6 +919,29 @@ retention_args() {
     done
 }
 
+# free_kib DIR -- free space on DIR's disk; empty if unknown.
+free_kib() {
+    df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print $4}'
+}
+
+# use_spare_tmp -- if restic's temp dir has less than 1 GiB free, use another
+# disk for the rest of the run. It is usually on the local repo's disk; once
+# that is nearly full every copy fails, and local retention, the only thing that
+# frees space, waits for the targets forever.
+use_spare_tmp() {
+    local now dir
+    now="$(free_kib "${TMPDIR:-/tmp}")" || now=""
+    [[ -n "${now}" ]] && (( now < 1048576 )) || return 0
+    for dir in /var/tmp /tmp; do
+        (( $(free_kib "${dir}") + 0 > now )) || continue
+        SPARE_TMP="$(mktemp -d "${dir}/restic-backup.XXXXXX" 2>/dev/null)" || { SPARE_TMP=""; continue; }
+        log "Only $(( now / 1024 )) MiB free in ${TMPDIR:-/tmp} -- using ${SPARE_TMP} for restic's temp files"
+        export TMPDIR="${SPARE_TMP}"
+        return 0
+    done
+    log "WARNING: only $(( now / 1024 )) MiB free in ${TMPDIR:-/tmp}, and neither /var/tmp nor /tmp can be used instead"
+}
+
 # apply_retention LABEL REPO PASSWORD_FILE DAILY WEEKLY MONTHLY YEARLY
 # Returns RC_OK, RC_FAIL, or RC_WARN if skipped because REPO holds a snapshot
 # from the future. module_snapshot_sanity only sees the local repo; a target
@@ -954,7 +982,7 @@ apply_retention() {
     if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" \
         "${RETRY_LOCK_ARGS[@]}" forget \
         --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" \
-        "${keep_args[@]}" --prune; then
+        "${keep_args[@]}" --prune "${PRUNE_ARGS[@]}"; then
         log "[${label}] ERROR: retention/prune failed"
         return 1
     fi
@@ -1627,6 +1655,12 @@ baseline_write() {
         && mv -f -- "${STATE_BASELINE}.new" "${STATE_BASELINE}" ) 2>/dev/null
 }
 
+# shrink_held -- true while the shrink guard holds retention (line 3 of
+# STATE_BASELINE, see shrink_check).
+shrink_held() {
+    (( SHRINK_GUARD_PERCENT > 0 )) && [[ -n "${STATE_BASELINE}" && -n "$(sed -n 3p "${STATE_BASELINE}" 2>/dev/null)" ]]
+}
+
 module_local_backup() (
     set +e
     local src name path pattern
@@ -1706,6 +1740,33 @@ module_local_backup() (
     rm -f "${RUN_CAPTURE}"
     return "${module_rc}"
 )
+
+# module_free_space -- the backup ran out of space: delete the data it left
+# behind. `forget --prune` does that only if it also removes a snapshot, which
+# it usually does not when there is no new one. No snapshot is touched, so this
+# is safe while retention is on hold. Repacking (for packs that are only partly
+# unused) writes first: none at first, then no more than there is free space.
+module_free_space() (
+    set +e
+    local limit
+    log "[local] Disk full -- removing what the failed backup left behind ..."
+    for limit in 0 free; do
+        [[ "${limit}" == "0" ]] || limit="$(repack_limit)"
+        if ! run_logged "${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" \
+            "${RETRY_LOCK_ARGS[@]}" prune --max-repack-size "${limit}"; then
+            log "[local] WARNING: that failed -- free some space on the local disk by hand"
+            return "${RC_FAIL}"
+        fi
+    done
+)
+
+# repack_limit -- free space on the local repo's disk as a restic size.
+repack_limit() {
+    local free
+    free="$(free_kib "${LOCAL_REPO}")" || free=""
+    printf '%s' "${free:+${free}K}"
+    [[ -n "${free}" ]] || printf '0'
+}
 
 # module_local_retention -- forget/prune on the local repo. Runs after the
 # targets so that every reachable target has copied a snapshot before it
@@ -2033,13 +2094,22 @@ rc=0; run_module module_local_backup || rc=$?
 if (( rc == RC_SHRUNK )); then
     block_retention "the new snapshot is much smaller than the last normal one (see the [local] warning)"
     rc="${RC_WARN}"
+elif shrink_held; then
+    # No new file count (e.g. the backup failed), so an earlier run's hold
+    # stands: the targets would prune the good snapshots.
+    block_retention "an earlier snapshot was much smaller than the last normal one, and this run could not tell if the files are back"
 fi
 # A full disk stays full unless retention runs: every later backup would fail.
 # Safe without a new snapshot, as forget keeps the newest ones of each tier.
 disk_full="no"
 if (( rc == RC_NOSPACE )); then
     disk_full="yes"
+    use_spare_tmp
+    run_module module_free_space || true
+    PRUNE_ARGS=(--max-repack-size "$(repack_limit)")
     rc="${RC_FAIL}"
+else
+    use_spare_tmp
 fi
 record_module "local backup" "${rc}"
 local_backup_rc="${rc}"

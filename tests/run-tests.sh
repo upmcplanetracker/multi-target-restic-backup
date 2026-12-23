@@ -73,6 +73,7 @@ sub=""
 for a in "\$@"; do case "\$a" in backup|copy|forget|check|init|cat) sub="\$a"; break;; esac; done
 echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
 if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
+if [[ "\${sub}" == backup && -e "${T}/no_space" ]]; then echo "Fatal: no space left on device" >&2; exit 1; fi
 if [[ "\${sub}" == copy && -e "${T}/slow_copy" ]]; then exec sleep 60; fi
 if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30 & echo \$! > "${T}/sleep.pid"; wait; fi
 exec "${REAL_RESTIC}" "\$@"
@@ -922,6 +923,27 @@ test_shrink_hold_lasts_until_files_are_back() {
     assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes"
 }
 
+test_shrink_hold_survives_failed_backup() {
+    # Night 3 of an outage: the backup itself fails, so there is no new
+    # snapshot to compare. The targets must still not prune.
+    new_env "${FUNCNAME[0]}"
+    add_target t 'KEEP_DAILY=1'
+    local i
+    for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
+    run_backup
+    rm -rf "${T}/src/docs"
+    run_backup
+    rm -f "${T}/src/b.txt"
+    run_backup
+    assert_rc 1
+    assert_log "is an empty directory"
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots (none pruned)"
+    # Guard switched off: no hold either.
+    cfg 'SHRINK_GUARD_PERCENT=0'
+    run_backup
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 1 "target snapshots with the guard off"
+}
+
 test_accept_shrink() {
     new_env "${FUNCNAME[0]}"
     local i
@@ -1007,25 +1029,42 @@ test_target_timeout() {
 
 test_full_disk_recovers() {
     # Local retention waited for a target until the disk was full. It was
-    # skipped after a failed backup, so nothing ever freed any space.
+    # skipped after a failed backup, so nothing ever freed any space. restic's
+    # temp files are on that disk too, so without other space no copy works.
     new_env "${FUNCNAME[0]}"
     mkdir -p "${T}/disk" "${T}/targets/nas"
-    mount -t tmpfs -o size=60m tmpfs "${T}/disk"
+    mount -t tmpfs -o size=70m tmpfs "${T}/disk"
     MOUNTS+=("${T}/disk")
     add_target nas "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
-        "LOCAL_REPO=${T}/disk/repo" 'KEEP_DAILY=1'
+        "LOCAL_REPO=${T}/disk/repo" "LOCAL_TMP=${T}/disk/tmp" 'KEEP_DAILY=1'
     local _
-    for _ in 1 2 3 4; do
+    for _ in 1 2 3 4 5; do
         head -c 18M /dev/urandom > "${T}/src/big"
         run_backup
     done
     assert_log "no space left on device"
     mount_tmpfs "${T}/targets/nas"
-    run_backup
-    assert_rc 1
+    run_backup    # may still fail, but frees space
     assert_log "[local] Retention/prune complete."
     run_backup
     assert_rc 0
+}
+
+test_leftovers_of_full_disk_removed() {
+    # A backup that ran out of space leaves packs no snapshot uses. `forget
+    # --prune` ignored them when there was no snapshot to forget. Target down.
+    new_env "${FUNCNAME[0]}"
+    add_target nas "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas"
+    run_backup
+    local id pack
+    id="$(head -c 1M /dev/urandom | tee "${T}/pack" | sha256sum | cut -c 1-64)"
+    pack="${T}/local-repo/data/${id:0:2}/${id}"
+    mkdir -p "${pack%/*}"; mv "${T}/pack" "${pack}"
+    touch "${T}/no_space"
+    run_backup
+    assert_rc 1
+    [[ ! -e "${pack}" ]] || fail_check "leftover pack is still there"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots (untouched)"
 }
 
 test_undelivered_report_mentioned_by_next_run() {
