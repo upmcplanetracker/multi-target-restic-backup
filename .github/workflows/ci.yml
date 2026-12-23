@@ -59,7 +59,8 @@ jobs:
         run: |
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
-            bzip2 ca-certificates curl procps util-linux
+            bindfs bzip2 ca-certificates curl fuse3 procps util-linux
+          command -v bindfs   # without it the dead-mount tests are skipped
           tee --version | head -n 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

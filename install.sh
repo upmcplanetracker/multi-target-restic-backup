@@ -110,8 +110,11 @@ config_get() {
     (
         set +eu
         if config_is_safe; then
+            # shellcheck disable=SC2317,SC2329  # called by the config
+            exit() { :; }    # one in the config must not end this subshell early
             # shellcheck disable=SC1090
             source "${CONFIG}" >/dev/null 2>&1
+            unset -f exit
         fi
         printf '%s' "${!1:-$2}"
     )
@@ -191,8 +194,11 @@ if [[ "${INSTALL_SYSTEMD}" == "yes" ]]; then
         mapfile -t automount_units < <(
             set +eu
             config_is_safe || exit 0
+            # shellcheck disable=SC2317,SC2329  # called by the config
+            exit() { :; }    # see config_get
             # shellcheck disable=SC1090
             source "${CONFIG}" >/dev/null 2>&1
+            unset -f exit
             # Array or multi-line value: see TARGET_LIST in restic-backup.sh.
             target_list="${ENABLED_TARGETS[*]}"
             read -r -a names <<< "${target_list//[$'\n\t']/ }"

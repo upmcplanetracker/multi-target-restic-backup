@@ -80,7 +80,7 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `RESTIC_TAG` / `RESTIC_HOST` | `daily` / `uname -n` | Snapshot tag and host; retention and copies are scoped to these. Set `RESTIC_HOST` explicitly if the hostname can change (containers, reinstalls) |
 | `KEEP_DAILY` `KEEP_WEEKLY` `KEEP_MONTHLY` `KEEP_YEARLY` | `7` `0` `0` `0` | Retention; `0` = off for that tier, all `0` = never forget/prune |
 | `AUTO_INIT` | `yes` | Create a repo when restic reports none exists. `no` = report instead |
-| `SHRINK_GUARD_PERCENT` | `50` | If the new snapshot has this % fewer files than its parent (a nested mount went away, a share half-mounted), retention is skipped on every repo for that run and you get a warning. `0` = off |
+| `SHRINK_GUARD_PERCENT` | `50` | If the new snapshot has this % fewer files than the last normal one (a nested mount went away, a share half-mounted), retention is skipped on every repo, with a warning each run, until the files are back or you run `restic-backup.sh --accept-shrink`. `0` = off |
 | `RESTORE_TEST_FILE` | — | A small, rarely-changing file inside `BACKUP_SOURCE`. After each copy it is read back (`restic dump`) from every target's latest snapshot and compared with the local repo's — proves the target and its password actually restore. Per target: `TARGET_<NAME>_RESTORE_TEST=no` to skip |
 | `LOCAL_RETENTION_WAITS_FOR_TARGETS` | `yes` | Skip local `forget --prune` in a run where any target failed, so a target that is down longer than the local retention window still gets every snapshot when it comes back. `no` = always prune |
 | `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
@@ -99,6 +99,7 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `TARGET_<NAME>_PASSWORD_FILE` | all | Its password (can differ per target) |
 | `TARGET_<NAME>_KEEP_*` | all | Per-target retention override, e.g. keep 12 monthlies offsite only |
 | `TARGET_<NAME>_CHECK` | all | `yes` = `restic check` this target after copying |
+| `TARGET_<NAME>_TIMEOUT` | all | Seconds before a restic command for this target is stopped (default `0` = never), so a server that dies in mid-copy can't keep the targets after it from running. Allow for the largest copy; a stopped one is continued next run |
 | `TARGET_<NAME>_RESTORE_TEST` | all | `no` = skip the `RESTORE_TEST_FILE` read-back for this target (default `yes`) |
 | `TARGET_<NAME>_MOUNTPOINT` | path | Refuse unless really mounted; `REPO` must be inside it |
 | `TARGET_<NAME>_MOUNT_FSTYPE` | path | Also require this type, e.g. `nfs,nfs4` or `cifs` |
@@ -123,8 +124,8 @@ How a run works
 
 1. **Preflight** — config, permissions, restic version, mounts, lock. Anything wrong here means nothing can run: you're notified and it stops. That includes a config that fails to load (a typo, a failing command, a syntax error): the settings above the error still apply, so the failure is emailed/pinged.
 2. **Snapshot sanity** (read-only) — if the newest existing snapshot is newer than the system clock (booted before NTP sync, dead RTC battery), retention is skipped on every repository this run, because `forget` would delete the snapshot being taken. If the tag only has snapshots under another hostname, you get a warning (see `RESTIC_HOST`).
-3. **Local backup.** Refused if a source is an empty directory (almost always an unmounted disk or share). If the new snapshot has far fewer files than its parent (`SHRINK_GUARD_PERCENT`), retention is skipped on every repo this run.
-4. **Each target, in order:** check its mount (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` (only the snapshots this target's retention would keep) → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
+3. **Local backup.** Refused if a source is an empty directory (almost always an unmounted disk or share). If the new snapshot has far fewer files than the last normal one (`SHRINK_GUARD_PERCENT`), retention is skipped on every repo until they are back. If the backup fails because the disk is full, local retention still runs, to free space for the next run.
+4. **Each target, in order:** check that its mount is there and responds (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` (only the snapshots this target's retention would keep) → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
 5. **Local retention** (`forget --prune`) — after the targets, and skipped if the local backup or (with `LOCAL_RETENTION_WAITS_FOR_TARGETS=yes`) any target failed.
 6. **`restic check`** of the local repo.
 7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures.
@@ -195,7 +196,8 @@ Troubleshooting
 * **"restic X is too old"** — see [Installing restic](#installing-restic).
 * **No email** — test `echo test | mail -s test you@example.com` on its own first. Under systemd sandboxing, see `hardening.conf`.
 * **"did not load cleanly"** — the listed config line failed. Nothing was backed up. Run `bash -n /etc/restic-backup.env` for syntax errors.
-* **"snapshot X has N files, its parent Y had M"** — check that every source (and anything mounted inside one) is really there. If the data was deleted on purpose, nothing to do: the next run compares against this snapshot.
+* **"snapshot X has N files, the last normal one had M"** — check that every source (and anything mounted inside one) is really there. Retention resumes when the files are back. If they were deleted on purpose, run `sudo restic-backup.sh --accept-shrink` once.
+* **"... does not respond"** — it is mounted, but its server doesn't answer. Raise `MOUNT_TRIGGER_TIMEOUT` (30 s) if it is only slow, e.g. disks spinning up.
 * **"restore test FAILED"** — the target can't give back `RESTORE_TEST_FILE` as the local repo has it: wrong password file, damaged repo, or someone else's snapshots under your tag/host. Run `restic -r <REPO> check` and a manual restore.
 * **"... set in the environment or main config -- every target sees them"** — move cloud credentials into the target's `ENV_FILE` (check `systemctl cat restic-backup` for `Environment=` lines).
 * **"another backup run is already in progress"** — a run is still going (check `systemctl status restic-backup`), or one is hung on an unreachable NFS server; the systemd unit's `TimeoutStartSec` ends those.
@@ -219,13 +221,17 @@ v1 configs keep working, with these changes (details in [CHANGELOG.md](CHANGELOG
 * Copies and retention are scoped to `RESTIC_HOST` as well as `RESTIC_TAG`.
 * Email subjects include the hostname by default (`MAIL_SUBJECT_TAG`).
 
+### Upgrading to 2.3
+
+No config changes are required. After a shrink warning, retention now stays on hold (with a warning every run) until the files are back; if you deleted them on purpose, run `sudo restic-backup.sh --accept-shrink` once.
+
 ### Upgrading to 2.2
 
 Re-run `sudo ./install.sh`: the service unit gains `StateDirectory=` and `TimeoutStopSec=`. (If you only copy the script and use `ProtectSystem=strict`, every run warns that `STATE_DIR` isn't writable.) Runs may now be refused or warn where they used to look fine:
 
 * **Refused:** a source that is a symlink, a relative `LOCAL_REPO`, two uses of the same repository, `--dry-run` / `--host` in `BACKUP_EXTRA_ARGS`, `exit` or a failing `source` in the config, and a repository that existed earlier but is gone.
 * **Warning:** unknown setting names (retention waits if it is a `KEEP_*`), an unwritable `LOG_FILE`, `MAIL_TO` without a `mail` command, `--quiet` / `--json` in `BACKUP_EXTRA_ARGS` (they blind the shrink guard).
-* Repositories and `LOCAL_TMP` inside a source are now excluded automatically. If they were being backed up, the first run may trip `SHRINK_GUARD_PERCENT` once.
+* Repositories and `LOCAL_TMP` inside a source are now excluded automatically. If they were being backed up, the first run may trip `SHRINK_GUARD_PERCENT`; `--accept-shrink` clears it.
 
 ### Upgrading to 2.1
 
@@ -238,7 +244,7 @@ No config changes are required. `SHRINK_GUARD_PERCENT` (on by default) and `REST
 Tests
 -----
 
-`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (65 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (75 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
 
 License
 -------

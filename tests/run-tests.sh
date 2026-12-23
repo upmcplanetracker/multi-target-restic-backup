@@ -6,7 +6,7 @@
 # and tmpfs mounts. Nothing outside a temporary directory is touched.
 #
 # Requirements: root (tmpfs mounts, root-owned secret files), restic >= 0.17,
-# findmnt, flock, timeout.
+# findmnt, flock, timeout; bindfs for the dead-mount tests (skipped without).
 #
 # Usage:
 #   sudo tests/run-tests.sh                      # uses `restic` from PATH
@@ -39,6 +39,7 @@ declare -a FAILED_TESTS=()
 
 cleanup() {
     local m
+    pkill -CONT -f -- "^bindfs .*${WORK}" 2>/dev/null
     for m in "${MOUNTS[@]}"; do
         umount "${m}" 2>/dev/null || true
     done
@@ -72,6 +73,7 @@ sub=""
 for a in "\$@"; do case "\$a" in backup|copy|forget|check|init|cat) sub="\$a"; break;; esac; done
 echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
 if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
+if [[ "\${sub}" == copy && -e "${T}/slow_copy" ]]; then exec sleep 60; fi
 if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30 & echo \$! > "${T}/sleep.pid"; wait; fi
 exec "${REAL_RESTIC}" "\$@"
 EOF
@@ -109,11 +111,25 @@ mount_tmpfs() {
     MOUNTS+=("$1")
 }
 
+# mount_dead DIR -- mount at DIR whose server has stopped answering: it is
+# mounted, but everything that touches it blocks (like a dead NFS server).
+# Returns 1 if bindfs is not available.
+mount_dead() {
+    command -v bindfs >/dev/null || { echo "    SKIPPED: no bindfs"; return 1; }
+    mkdir -p "$1" "${T}/backing"
+    bindfs -f "${T}/backing" "$1" &
+    local pid=$! _
+    disown "${pid}"    # not one of the jobs a later bare `wait` waits for
+    MOUNTS+=("$1")
+    for _ in {1..50}; do findmnt --mountpoint "$1" >/dev/null && break; sleep 0.1; done
+    kill -STOP "${pid}"
+}
+
 # run_backup [ARGS...] -- run the script with the test config; sets RC.
 # AWS_* are cleared so credentials from the calling environment can't mask
-# a leak between targets.
+# a leak between targets. RUN_LIMIT=N kills it after N seconds.
 run_backup() {
-    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+    ${RUN_LIMIT:+timeout -k 1 "${RUN_LIMIT}"} env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
         PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
         "${SCRIPT}" "$@" "${T}/etc/backup.env" > "${T}/stdout" 2>&1
     RC=$?
@@ -869,8 +885,8 @@ test_killed_run_reported_by_next() {
 }
 
 test_shrink_warning_survives_killed_run() {
-    # Run 2 sees the shrink and is killed before reporting. Run 3 compares
-    # with run 2's snapshot, sees nothing odd, and must still not prune.
+    # Run 2 saves a shrunken snapshot and is killed before reporting. That
+    # snapshot is run 3's parent, and run 3 must still not prune.
     new_env "${FUNCNAME[0]}"
     local i
     for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
@@ -881,10 +897,177 @@ test_shrink_warning_survives_killed_run() {
     kill_run
     run_backup
     assert_rc 0
-    assert_log "an interrupted run found: snapshot"
     assert_eq "$(snapshot_count "${T}/local-repo")" 3 "local snapshots (none pruned)"
+}
+
+test_shrink_hold_lasts_until_files_are_back() {
+    # An outage of several nights: from the second one on, the parent is as
+    # small as the new snapshot. Used to be "OK", and pruned the good ones.
+    new_env "${FUNCNAME[0]}"
+    local i
+    for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
+    cfg 'KEEP_DAILY=1'
     run_backup
-    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes once reported"
+    mv "${T}/src/docs" "${T}/away"
+    run_backup; run_backup
+    : > "${T}/notify.log"
+    run_backup
+    assert_notify warning
+    assert_log "the last normal one had 12"
+    assert_log ", since 20"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 4 "local snapshots (none pruned)"
+    mv "${T}/away" "${T}/src/docs"
+    run_backup
+    assert_notify success
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes"
+}
+
+test_accept_shrink() {
+    new_env "${FUNCNAME[0]}"
+    local i
+    for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
+    cfg 'KEEP_DAILY=1'
+    run_backup --accept-shrink
+    assert_rc 0
+    grep -q "Nothing to accept" "${T}/stdout" || fail_check "accepted without a hold"
+    run_backup
+    rm -rf "${T}/src/docs"
+    run_backup
+    assert_log "--accept-shrink ${T}/etc/backup.env"
+    : > "${T}/notify.log"
+    run_backup --accept-shrink
+    assert_rc 0
+    [[ ! -s "${T}/notify.log" ]] || fail_check "--accept-shrink sent a report"
+    run_backup
+    assert_notify success
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes"
+}
+
+test_shrink_hold_copies_only_what_target_keeps() {
+    new_env "${FUNCNAME[0]}"
+    add_target t 'KEEP_DAILY=30' 'TARGET_T_KEEP_DAILY=2'
+    local_restic init -q >/dev/null
+    local d
+    for d in {1..10}; do echo "${d}" > "${T}/src/docs/f${d}"; done
+    for d in 5 4 3 2 1; do
+        echo "${d}" > "${T}/src/changing"
+        local_restic backup -q --tag daily --host testhost --time "$(date -d "${d} days ago" '+%Y-%m-%d %H:%M:%S')" "${T}/src" >/dev/null
+    done
+    run_backup
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots"
+    rm -rf "${T}/src/docs"
+    run_backup
+    assert_log "Retention is SKIPPED on every repository this run"
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 3 "target snapshots (only the new one added)"
+}
+
+test_dead_mount_does_not_block_other_targets() {
+    new_env "${FUNCNAME[0]}"
+    mount_dead "${T}/targets/nas" || return
+    cfg 'ENABLED_TARGETS="nas ok"' \
+        "TARGET_NAS_TYPE=path" "TARGET_NAS_REPO=${T}/targets/nas/repo" \
+        "TARGET_NAS_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
+        "TARGET_OK_TYPE=path" "TARGET_OK_REPO=${T}/targets/ok" "TARGET_OK_PASSWORD_FILE=${T}/etc/target.pass"
+    RUN_LIMIT=90 run_backup
+    assert_log "${T}/targets/nas does not respond"
+    assert_eq "$(snapshot_count "${T}/targets/ok" "${T}/etc/target.pass")" 1 "snapshots on the target after it"
+    assert_mail "FAILED (1 of 5 steps)"
+}
+
+test_dead_source_reported() {
+    new_env "${FUNCNAME[0]}"
+    mount_dead "${T}/share" || return
+    cfg "BACKUP_SOURCE=(${T}/src ${T}/share)"
+    RUN_LIMIT=60 run_backup
+    assert_rc 1
+    assert_log "${T}/share does not respond"
+    assert_mail "FAILED -- backup did not start"
+}
+
+test_target_timeout() {
+    # A server that dies in mid-copy.
+    new_env "${FUNCNAME[0]}"
+    cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/t" \
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_T_TIMEOUT=3"
+    touch "${T}/slow_copy"
+    run_backup
+    assert_rc 1
+    assert_log "copy stopped after 3s"
+    assert_log "local repository check: OK"
+    rm "${T}/slow_copy"
+    run_backup
+    assert_rc 0
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots"
+}
+
+test_full_disk_recovers() {
+    # Local retention waited for a target until the disk was full. It was
+    # skipped after a failed backup, so nothing ever freed any space.
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/disk" "${T}/targets/nas"
+    mount -t tmpfs -o size=60m tmpfs "${T}/disk"
+    MOUNTS+=("${T}/disk")
+    add_target nas "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
+        "LOCAL_REPO=${T}/disk/repo" 'KEEP_DAILY=1'
+    local _
+    for _ in 1 2 3 4; do
+        head -c 18M /dev/urandom > "${T}/src/big"
+        run_backup
+    done
+    assert_log "no space left on device"
+    mount_tmpfs "${T}/targets/nas"
+    run_backup
+    assert_rc 1
+    assert_log "[local] Retention/prune complete."
+    run_backup
+    assert_rc 0
+}
+
+test_undelivered_report_mentioned_by_next_run() {
+    # The outage that fails the run also stops its report.
+    new_env "${FUNCNAME[0]}"
+    cfg 'AUTO_INIT=no' 'NOTIFY_CMD=false' 'MAIL_ON_WARNING=no'
+    mv "${T}/bin/mail" "${T}/mail.ok"
+    printf '#!/bin/sh\ncat >/dev/null; exit 1\n' > "${T}/bin/mail"; chmod 755 "${T}/bin/mail"
+    run_backup
+    assert_rc 1
+    mv "${T}/mail.ok" "${T}/bin/mail"
+    cfg 'AUTO_INIT=yes'
+    run_backup
+    assert_rc 0
+    assert_log "1 earlier report(s) could not be delivered, the last: 20"
+    assert_mail "WARNING"
+    rm "${T}/mail.out"
+    run_backup
+    assert_no_mail
+}
+
+test_sigterm_during_final_report() {
+    # Used to send a second report saying the finished run was interrupted.
+    new_env "${FUNCNAME[0]}"
+    cfg "NOTIFY_CMD='echo \"\${RB_STATUS}\" >> \"${T}/n.log\"; sleep 3; echo done >> \"${T}/n.log\"'"
+    PATH="${T}/bin:${PATH}" RESTIC_CACHE_DIR="${T}/cache" \
+        "${SCRIPT}" "${T}/etc/backup.env" > "${T}/stdout" 2>&1 < /dev/null &
+    local pid=$! _
+    for _ in {1..400}; do [[ -s "${T}/n.log" ]] && break; sleep 0.1; done
+    kill -TERM "${pid}"
+    wait "${pid}"; RC=$?
+    assert_rc 0
+    assert_eq "$(tr '\n' ' ' < "${T}/n.log")" "success done " "reports"
+    assert_no_mail
+}
+
+test_enabled_targets_never_set_warns() {
+    new_env "${FUNCNAME[0]}"
+    add_target t
+    sed -i 's/^ENABLED_TARGETS=/TARGETS=/' "${T}/etc/backup.env"
+    run_backup
+    assert_log "never sets ENABLED_TARGETS"
+    assert_notify warning
+    : > "${T}/notify.log"
+    cfg 'ENABLED_TARGETS=()'
+    run_backup
+    assert_notify success
 }
 
 test_vanished_repo_not_recreated() {
