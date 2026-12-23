@@ -1744,14 +1744,29 @@ module_local_backup() (
 # module_free_space -- the backup ran out of space: delete the data it left
 # behind. `forget --prune` does that only if it also removes a snapshot, which
 # it usually does not when there is no new one. No snapshot is touched, so this
-# is safe while retention is on hold. Without repacking, which writes first.
+# is safe while retention is on hold. Repacking (for packs that are only partly
+# unused) writes first: none at first, then no more than there is free space.
 module_free_space() (
     set +e
+    local limit
     log "[local] Disk full -- removing what the failed backup left behind ..."
-    run_logged "${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" \
-        "${RETRY_LOCK_ARGS[@]}" prune --max-repack-size 0 \
-        || log "[local] WARNING: that failed -- free some space on the local disk by hand"
+    for limit in 0 free; do
+        [[ "${limit}" == "0" ]] || limit="$(repack_limit)"
+        if ! run_logged "${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" \
+            "${RETRY_LOCK_ARGS[@]}" prune --max-repack-size "${limit}"; then
+            log "[local] WARNING: that failed -- free some space on the local disk by hand"
+            return "${RC_FAIL}"
+        fi
+    done
 )
+
+# repack_limit -- free space on the local repo's disk as a restic size.
+repack_limit() {
+    local free
+    free="$(free_kib "${LOCAL_REPO}")" || free=""
+    printf '%s' "${free:+${free}K}"
+    [[ -n "${free}" ]] || printf '0'
+}
 
 # module_local_retention -- forget/prune on the local repo. Runs after the
 # targets so that every reachable target has copied a snapshot before it
@@ -2089,11 +2104,13 @@ fi
 disk_full="no"
 if (( rc == RC_NOSPACE )); then
     disk_full="yes"
-    PRUNE_ARGS=(--max-repack-size 0)
+    use_spare_tmp
     run_module module_free_space || true
+    PRUNE_ARGS=(--max-repack-size "$(repack_limit)")
     rc="${RC_FAIL}"
+else
+    use_spare_tmp
 fi
-use_spare_tmp
 record_module "local backup" "${rc}"
 local_backup_rc="${rc}"
 
