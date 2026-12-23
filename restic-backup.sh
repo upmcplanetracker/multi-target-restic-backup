@@ -398,7 +398,12 @@ run_logged() {
         trap '' TERM INT HUP
         exec tee -ap "${LOG_FILE}" ${RUN_LOG:+"${RUN_LOG}"} ${RUN_CAPTURE:+"${RUN_CAPTURE}"} 2>/dev/null
     )
-    return "${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}"
+    # CMD is `timeout -k N LIMIT ...` for commands with a time limit.
+    if [[ "$1" == "timeout" ]] && (( rc == 124 || rc == 137 )); then
+        log "ERROR: stopped by the time limit of ${4}s"
+    fi
+    return "${rc}"
 }
 
 # log_tail N -- last N lines of this run for notification bodies.
@@ -1718,7 +1723,7 @@ module_target() (
     set +e
     local name="$1"
     local type repo password_file env_file mountpoint fstypes recover check restore_test
-    local module_rc="${RC_OK}" retention_rc copy_rc limit id mark have
+    local module_rc="${RC_OK}" retention_rc limit id mark have
     local -a keep_values=() keep_args=() copy_ids=()
 
     type="$(target_var "${name}" TYPE)"
@@ -1808,17 +1813,12 @@ module_target() (
     fi
 
     log "[${name}] Copying snapshots ..."
-    run_logged "${RESTIC_RUN[@]}" "${RETRY_LOCK_ARGS[@]}" copy \
+    if ! run_logged "${RESTIC_RUN[@]}" "${RETRY_LOCK_ARGS[@]}" copy \
         --from-repo "${LOCAL_REPO}" \
         --from-password-file "${LOCAL_PASSWORD_FILE}" \
         -r "${repo}" \
         --password-file "${password_file}" \
-        "${copy_what[@]}"
-    copy_rc=$?
-    if (( limit > 0 && (copy_rc == 124 || copy_rc == 137) )); then
-        log "[${name}] ERROR: copy stopped after ${limit}s (TARGET_${name^^}_TIMEOUT); the next run continues it"
-        return "${RC_FAIL}"
-    elif (( copy_rc != 0 )); then
+        "${copy_what[@]}"; then
         log "[${name}] ERROR: copy failed"
         return "${RC_FAIL}"
     fi

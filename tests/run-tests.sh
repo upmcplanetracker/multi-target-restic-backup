@@ -988,15 +988,20 @@ test_target_timeout() {
     # A server that dies in mid-copy.
     new_env "${FUNCNAME[0]}"
     cfg 'ENABLED_TARGETS="t"' "TARGET_T_TYPE=path" "TARGET_T_REPO=${T}/targets/t" \
-        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass" "TARGET_T_TIMEOUT=3"
+        "TARGET_T_PASSWORD_FILE=${T}/etc/target.pass"
+    run_backup
+    # Not tighter: opening a repository takes seconds on a busy machine.
+    cfg "TARGET_T_TIMEOUT=20"
     touch "${T}/slow_copy"
     run_backup
     assert_rc 1
-    assert_log "copy stopped after 3s"
+    assert_log "stopped by the time limit of 20s"
+    assert_log "[t] ERROR: copy failed"
     assert_log "local repository check: OK"
     rm "${T}/slow_copy"
     run_backup
     assert_rc 0
+    # The first and the newest: forget keeps the oldest while a tier isn't full.
     assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots"
 }
 
