@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.3.0
+
+Boundary hardening, fourth pass. Every item was reproduced on 2.2.0 and has a
+regression test.
+
+**Changed behaviour:** after a shrink warning, retention stays on hold until
+the files are back. If you deleted them on purpose, run
+`restic-backup.sh --accept-shrink` once. (Before, the second run pruned.)
+
+### Fixed -- silent data loss
+- **An outage longer than one night got past the shrink guard.** From the second run on, the parent was as small as the new snapshot: the run said OK, and retention replaced the good snapshots, locally and on every target. The guard now compares with the last normal file count, kept in `STATE_DIR`.
+- **Targets defined but `ENABLED_TARGETS` never set** (e.g. misspelled `TARGETS=`): nothing was copied and the run said OK. Now a warning.
+- **A report that no notifier took was lost**, e.g. when the network outage that failed the run also stopped the mail. The next run mentions it.
+
+### Fixed -- failing or duplicated work
+- **A mounted share whose server is down hung the whole run**, so the targets after it got no copies. Targets, sources and `LOCAL_REPO` must now answer within `MOUNT_TRIGGER_TIMEOUT`.
+- **A full local disk stayed full**: retention was skipped after a failed backup, so every later backup failed too. It now runs if the backup failed for lack of space.
+- **During a shrink warning, snapshots a target had already pruned were uploaded again.**
+- **SIGTERM while the final report was being sent** added a second report saying the finished run was interrupted.
+- `install.sh`: `exit` in the config gave a logrotate file without a path, or ended the install half-way.
+
+### Added
+- `--accept-shrink`, `TARGET_<NAME>_TIMEOUT`.
+
 ## 2.2.0
 
 Boundary hardening, third pass. Every item was reproduced on 2.1.1 and has a

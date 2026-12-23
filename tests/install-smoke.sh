@@ -59,6 +59,14 @@ fi
 leftovers="$(find /usr/local/sbin /etc -maxdepth 3 -name '.restic-backup*')"
 [[ -z "${leftovers}" ]] || die "temporary files left behind: ${leftovers}"
 
+# `exit` in the config: used to give a logrotate file without a path, or to
+# abort the install half-way.
+echo 'exit 3' >> /etc/restic-backup.env
+./install.sh
+grep -qF '"/var/log/smoke logs/backup.log" {' /etc/logrotate.d/restic-backup || die "exit in config: logrotate path lost"
+[[ -e "${UNITS}/restic-backup.service.d/automounts.conf" ]] || die "exit in config: automounts.conf lost"
+sed -i '/^exit 3$/d' /etc/restic-backup.env
+
 # Run it as a sandboxed service. mnt-smoke doesn't exist, so drop that target.
 sed -i 's/^ENABLED_TARGETS=.*/ENABLED_TARGETS=(one)/' /etc/restic-backup.env
 ./install.sh

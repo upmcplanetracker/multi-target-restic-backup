@@ -34,6 +34,7 @@
 #   restic-backup.sh [CONFIG]              run a backup
 #   restic-backup.sh --validate [CONFIG]   check config, secrets, mounts and
 #                                          repo access without backing up
+#   restic-backup.sh --accept-shrink [CONFIG]   end a shrink-guard hold
 #   restic-backup.sh --help | --version
 #
 # CONFIG defaults to $RESTIC_BACKUP_CONFIG, then /etc/restic-backup.env.
@@ -44,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.2.0"
+readonly SCRIPT_VERSION="2.3.0"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -54,7 +55,8 @@ readonly RC_FAIL=1
 readonly RC_WARN=2
 readonly RC_SKIP=3   # step deliberately not run; neither failure nor warning
 readonly RC_CLOCK=4  # snapshot sanity: clock behind newest snapshot
-readonly RC_SHRUNK=5 # local backup: snapshot much smaller than its parent
+readonly RC_SHRUNK=5 # local backup: snapshot much smaller than normal
+readonly RC_NOSPACE=6 # local backup: failed because the disk is full
 
 # A snapshot this many seconds newer than "now" means the clock went back.
 readonly CLOCK_SKEW_TOLERANCE=300
@@ -68,7 +70,7 @@ readonly HOST_NAME
 # ---- Command line -------------------------------------------------------------
 usage() {
     cat <<'EOF'
-Usage: restic-backup.sh [--validate] [CONFIG]
+Usage: restic-backup.sh [--validate | --accept-shrink] [CONFIG]
 
   CONFIG        Config file (default: $RESTIC_BACKUP_CONFIG, then
                 /etc/restic-backup.env)
@@ -76,6 +78,10 @@ Usage: restic-backup.sh [--validate] [CONFIG]
                 then exit. Backs nothing up, initializes nothing, sends no
                 notifications (with AUTOMOUNT_RECOVER=yes it may start a
                 target's automount). Exit 0 = all good, 1 = problems found.
+  --accept-shrink
+                The files the shrink guard reported missing were removed on
+                purpose: the next run takes the current state as normal and
+                retention resumes. Then exit.
   --help        Show this help
   --version     Show the script version
 EOF
@@ -86,6 +92,7 @@ CONFIG_ARG=""
 while (( $# > 0 )); do
     case "$1" in
         --validate) MODE="validate" ;;
+        --accept-shrink) MODE="accept-shrink" ;;
         --help|-h) usage; exit 0 ;;
         --version) echo "restic-backup.sh ${SCRIPT_VERSION}"; exit 0 ;;
         -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -251,7 +258,7 @@ LOCAL_RETENTION_WAITS_FOR_TARGETS SHRINK_GUARD_PERCENT RESTORE_TEST_FILE MOUNT_R
 MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT MAIL_TO MAIL_SUBJECT_TAG MAIL_ON_WARNING \
 MAIL_ON_SUCCESS NOTIFY_CMD NOTIFY_TIMEOUT HEALTHCHECK_URL "
 readonly KNOWN_TARGET_KEYS=" TYPE REPO PASSWORD_FILE ENV_FILE MOUNTPOINT MOUNT_FSTYPE AUTOMOUNT_RECOVER CHECK \
-RESTORE_TEST KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY "
+TIMEOUT RESTORE_TEST KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY "
 # Names set by the config (or files it sources).
 declare -a CONFIG_VARS=()
 mapfile -t CONFIG_VARS < <(LC_ALL=C comm -13 <(LC_ALL=C sort <<< "${VARS_BEFORE_CONFIG}") \
@@ -297,6 +304,8 @@ readonly NOTIFY_TIMEOUT="${NOTIFY_TIMEOUT:-120}"
 RESTIC_BIN="${RESTIC_BIN:-$(command -v restic || echo /usr/bin/restic)}"
 MAIL_BIN="$(command -v mail || echo /usr/bin/mail)"
 readonly RESTIC_BIN MAIL_BIN
+# How restic is called. module_target puts a time limit in front of it.
+declare -a RESTIC_RUN=("${RESTIC_BIN}")
 
 # Retry-lock flag shared by every repo-mutating restic command.
 declare -a RETRY_LOCK_ARGS=()
@@ -322,6 +331,9 @@ declare -a TARGETS=()
 # clock is behind the newest snapshot, or the new snapshot shrank sharply.
 RETENTION_BLOCKED="no"
 RETENTION_BLOCKED_REASON=""
+# "yes" if a target's retention policy can't be trusted to pick what to copy
+# (wrong clock, misspelled KEEP_*): then everything is copied.
+COPY_ALL="no"
 # "yes" once a preflight problem that doesn't stop the run should still make
 # its result a warning (a log line alone is never seen when all is "OK").
 PREFLIGHT_WARNED="no"
@@ -331,7 +343,8 @@ REPORTED="no"
 MODULE_PID=""
 # STATE_DIR files, set by state_init when STATE_DIR is usable.
 STATE_RUNNING=""   # exists while a run is in progress
-STATE_SHRUNK=""    # shrink warning of a run that has not been reported yet
+STATE_BASELINE=""  # file count of the last normal snapshot (see shrink_check)
+STATE_UNREPORTED="" # reports of earlier runs that could not be delivered
 # This run's log lines (backup mode). The report is built from it, so it is
 # complete even when LOG_FILE can't be written (full disk, bad path).
 RUN_LOG=""
@@ -385,7 +398,12 @@ run_logged() {
         trap '' TERM INT HUP
         exec tee -ap "${LOG_FILE}" ${RUN_LOG:+"${RUN_LOG}"} ${RUN_CAPTURE:+"${RUN_CAPTURE}"} 2>/dev/null
     )
-    return "${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}"
+    # CMD is `timeout -k N LIMIT ...` for commands with a time limit.
+    if [[ "$1" == "timeout" ]] && (( rc == 124 || rc == 137 )); then
+        log "ERROR: stopped by the time limit of ${4}s"
+    fi
+    return "${rc}"
 }
 
 # log_tail N -- last N lines of this run for notification bodies.
@@ -409,28 +427,26 @@ notifier_run() {
     fi
 }
 
-# send_email SUBJECT BODY -- best effort, never fatal. printf '%s' (not
-# echo -e) so nothing in the body is interpreted as an escape sequence.
+# send_email SUBJECT BODY -- returns 1 if it could not be handed over. printf
+# '%s' (not echo -e) so nothing in the body is interpreted as an escape.
 send_email() {
     local subject="$1"
     local body="$2"
 
-    if [[ -z "${MAIL_TO}" ]]; then
-        return 0
-    fi
     if [[ ! -x "${MAIL_BIN}" ]]; then
         log "WARNING: 'mail' binary not found -- skipping email (subject: ${subject})"
-        return 0
+        return 1
     fi
     if ! printf '%s\n' "${body}" | notifier_run "${MAIL_BIN}" -s "${MAIL_SUBJECT_TAG} ${subject}" "${MAIL_TO}"; then
         log "WARNING: failed to send email (subject: ${subject})"
         # Also on stderr: systemd keeps that in the journal.
         echo "restic-backup.sh: failed to send email: ${subject}" >&2
+        return 1
     fi
 }
 
 # healthcheck_ping SUFFIX [BODY] -- healthchecks.io-style ping. SUFFIX is
-# "/start", "" (success) or "/fail". Best effort, never fatal.
+# "/start", "" (success) or "/fail". Returns 1 if it did not get through.
 healthcheck_ping() {
     local suffix="$1"
     local body="${2:-}"
@@ -440,7 +456,7 @@ healthcheck_ping() {
     fi
     if ! command -v curl >/dev/null 2>&1; then
         log "WARNING: HEALTHCHECK_URL set but curl is not installed -- skipping ping"
-        return 0
+        return 1
     fi
     # The suffix goes before any query string: .../uuid/fail?rid=1, not
     # .../uuid?rid=1/fail.
@@ -450,6 +466,7 @@ healthcheck_ping() {
     if ! printf '%s' "${body:0:100000}" | curl -fsS -m 10 --retry 3 -o /dev/null \
         --data-binary @- "${url}" 2>/dev/null 200>&-; then
         log "WARNING: healthcheck ping failed (${url})"
+        return 1
     fi
 }
 
@@ -457,34 +474,57 @@ healthcheck_ping() {
 # STATUS is success | warning | failure. Emails according to the MAIL_ON_*
 # settings (failures always), pings HEALTHCHECK_URL, and runs NOTIFY_CMD
 # with RB_STATUS / RB_SUBJECT / RB_HOST in its environment and BODY on stdin.
+# If no channel took a warning or failure (the network outage that broke the
+# run usually breaks these too), it is kept for the next run to mention.
 notify() {
     local status="$1"
     local subject="$2"
     local body="$3"
+    local tried="no" delivered="no" file
 
     REPORTED="yes"
-    if [[ "${MODE}" == "validate" ]]; then
+    if [[ "${MODE}" != "backup" ]]; then
         return 0
     fi
+    # The work is over, only this (time-limited) report is left: a stop signal
+    # now must neither cut it off nor add a second, contradictory one.
+    trap '' TERM INT HUP
 
-    if [[ "${status}" == "failure" ]] \
+    # A warning that passes on an undelivered failure is always emailed.
+    if [[ -n "${MAIL_TO}" ]] && { [[ "${status}" == "failure" || -n "${STATE_UNREPORTED}" ]] \
         || [[ "${status}" == "warning" && "${MAIL_ON_WARNING}" == "yes" ]] \
-        || [[ "${status}" == "success" && "${MAIL_ON_SUCCESS}" == "yes" ]]; then
-        send_email "${subject}" "${body}"
+        || [[ "${status}" == "success" && "${MAIL_ON_SUCCESS}" == "yes" ]]; }; then
+        tried="yes"
+        send_email "${subject}" "${body}" && delivered="yes"
     fi
 
-    if [[ "${status}" == "failure" ]]; then
-        healthcheck_ping "/fail" "${body}"
-    else
-        healthcheck_ping "" "${body}"
+    if [[ -n "${HEALTHCHECK_URL}" ]]; then
+        tried="yes"
+        if [[ "${status}" == "failure" ]]; then
+            healthcheck_ping "/fail" "${body}" && delivered="yes"
+        else
+            healthcheck_ping "" "${body}" && delivered="yes"
+        fi
     fi
 
     if [[ -n "${NOTIFY_CMD}" ]]; then
-        if ! printf '%s\n' "${body}" | RB_STATUS="${status}" RB_SUBJECT="${subject}" \
+        tried="yes"
+        if printf '%s\n' "${body}" | RB_STATUS="${status}" RB_SUBJECT="${subject}" \
             RB_HOST="${HOST_NAME}" notifier_run bash -c "${NOTIFY_CMD}"; then
+            delivered="yes"
+        else
             log "WARNING: NOTIFY_CMD exited non-zero or timed out after ${NOTIFY_TIMEOUT}s"
             echo "restic-backup.sh: NOTIFY_CMD failed: ${subject}" >&2
         fi
+    fi
+
+    if [[ "${delivered}" == "yes" ]]; then
+        # This report mentions the undelivered ones (see state_init).
+        [[ -z "${STATE_UNREPORTED}" ]] || rm -f -- "${STATE_UNREPORTED}"
+    elif [[ "${tried}" == "yes" && "${status}" != "success" ]] && is_abs_path "${STATE_DIR}"; then
+        file="$(state_path unreported)"
+        ( umask 077; mkdir -p -- "${STATE_DIR}" && printf '%s: %s\n' "$(now_ts)" "${subject}" >> "${file}" ) 2>/dev/null \
+            || log "WARNING: this report was not delivered and could not be kept for the next run"
     fi
     return 0
 }
@@ -679,6 +719,15 @@ is_repo_location() {
     is_abs_path "$1" || [[ "$1" =~ ^[a-z0-9]+: ]]
 }
 
+# path_responds PATH -- false if even listing PATH hangs: a mount whose server
+# is gone still counts as mounted, and everything that touches it blocks. fd
+# 200 (run lock) closed: a stuck `ls` must not keep the lock.
+path_responds() {
+    local rc=0
+    timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A -- "$1" >/dev/null 2>&1 200>&- || rc=$?
+    (( rc != 124 && rc != 137 ))
+}
+
 # norm_path PATH -- PATH with "..", "." and "//" resolved, textually only:
 # symlinks aren't followed, so a dead NFS mount is never touched.
 norm_path() {
@@ -746,34 +795,38 @@ source_env_file() {
     return "${rc}"
 }
 
+# state_path SUFFIX -- path of this config's state file <key>.SUFFIX.
+state_path() {
+    local key
+    key="$(realpath -m -- "${CONFIG_FILE}" | sha256sum)"
+    printf '%s/%s.%s' "${STATE_DIR}" "${key:0:16}" "$1"
+}
+
 # state_init -- set up STATE_DIR (backup mode, run lock held) and pick up
 # what an earlier run could not finish:
-#   <key>.running  left behind: that run was killed without reporting
-#   <key>.shrunk   left behind: that run saw its snapshot shrink but never
-#                  got to report it; compared with its (shrunken) parent the
-#                  next snapshot looks normal, so retention would resume
+#   <key>.running     left behind: that run was killed without reporting
+#   <key>.unreported  reports that no notifier took, one per line
+#   <key>.files       file count of the last normal snapshot (shrink_check)
 # <key> identifies the config file, so several configs can share STATE_DIR.
 state_init() {
-    local key found
+    local found
     if ! ( umask 077; mkdir -p -- "${STATE_DIR}" && : >> "${STATE_DIR}/known-repos" ) 2>/dev/null; then
         preflight_warn "STATE_DIR ${STATE_DIR} is not writable -- a killed run or a vanished repository" \
             "can't be detected (systemd: add StateDirectory=restic-backup, or re-run install.sh)"
         return 0
     fi
-    key="$(realpath -m -- "${CONFIG_FILE}" | sha256sum)"
-    key="${key:0:16}"
-    if [[ -e "${STATE_DIR}/${key}.running" ]]; then
-        found="$(head -n 1 "${STATE_DIR}/${key}.running" 2>/dev/null)" || found=""
+    STATE_RUNNING="$(state_path running)"
+    STATE_BASELINE="$(state_path files)"
+    if [[ -e "${STATE_RUNNING}" ]]; then
+        found="$(head -n 1 "${STATE_RUNNING}" 2>/dev/null)" || found=""
         preflight_warn "the previous run (started ${found:-at an unknown time}) was killed before it could report" \
             "(SIGKILL, out of memory, power loss, container restart?). This run redoes its work."
     fi
-    if [[ -e "${STATE_DIR}/${key}.shrunk" ]]; then
-        found="$(head -n 1 "${STATE_DIR}/${key}.shrunk" 2>/dev/null)" || found=""
-        preflight_warn "an interrupted run found: ${found:-its snapshot much smaller than the one before}"
-        block_retention "an interrupted run's snapshot was much smaller than the one before it"
+    if [[ -s "$(state_path unreported)" ]]; then
+        STATE_UNREPORTED="$(state_path unreported)"
+        preflight_warn "$(wc -l < "${STATE_UNREPORTED}") earlier report(s) could not be delivered, the last:" \
+            "$(tail -n 1 "${STATE_UNREPORTED}") -- details in ${LOG_FILE}"
     fi
-    STATE_SHRUNK="${STATE_DIR}/${key}.shrunk"
-    STATE_RUNNING="${STATE_DIR}/${key}.running"
     ( umask 077; now_ts > "${STATE_RUNNING}" ) 2>/dev/null \
         || preflight_warn "could not write ${STATE_RUNNING} -- if this run is killed, nobody will be told"
 }
@@ -808,7 +861,7 @@ newest_time() {
 # latest_snapshots REPO PASSWORD_FILE -- JSON of the newest RESTIC_TAG
 # snapshot of each host/path group (read-only, no lock).
 latest_snapshots() {
-    "${RESTIC_BIN}" -r "$1" --password-file "$2" --no-lock \
+    "${RESTIC_RUN[@]}" -r "$1" --password-file "$2" --no-lock \
         snapshots --tag "${RESTIC_TAG}" "${@:3}" --latest 1 --json 2>/dev/null
 }
 
@@ -898,7 +951,7 @@ apply_retention() {
         return "${RC_WARN}"
     fi
     log "[${label}] Applying retention (${keep_args[*]}) ..."
-    if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+    if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" \
         "${RETRY_LOCK_ARGS[@]}" forget \
         --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" \
         "${keep_args[@]}" --prune; then
@@ -947,7 +1000,7 @@ ensure_repo() {
     local is_path="no"
     [[ "${repo}" == /* ]] && is_path="yes"
 
-    probe_out="$("${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" --no-lock cat config 2>&1 >/dev/null)"
+    probe_out="$("${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" --no-lock cat config 2>&1 >/dev/null)"
     probe_rc=$?
 
     case "${probe_rc}" in
@@ -956,7 +1009,7 @@ ensure_repo() {
                 log "[${label}] OK: repository ${repo} opens"
                 return 0
             fi
-            if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" unlock; then
+            if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" unlock; then
                 log "[${label}] WARNING: 'restic unlock' (stale locks) failed -- continuing"
             fi
             remember_repo "${repo}"
@@ -992,7 +1045,7 @@ ensure_repo() {
             fi
             if [[ "${is_path}" != "yes" ]]; then
                 sleep 5
-                "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" --no-lock cat config >/dev/null 2>&1
+                "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" --no-lock cat config >/dev/null 2>&1
                 probe_rc=$?
                 if (( probe_rc != 10 )); then
                     log "[${label}] ERROR: ${repo} first reported 'no repository', then restic exit ${probe_rc} --" \
@@ -1006,7 +1059,7 @@ ensure_repo() {
                             --from-password-file "${LOCAL_PASSWORD_FILE}"
                             --copy-chunker-params)
             fi
-            if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+            if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" \
                 init "${init_extra[@]}"; then
                 log "[${label}] ERROR: repository init failed"
                 return 1
@@ -1090,9 +1143,7 @@ ensure_mount() {
 
     for ((attempt = 1; attempt <= MOUNT_RECOVER_ATTEMPTS; attempt++)); do
         log "[${label}] triggering mount (attempt ${attempt}/${MOUNT_RECOVER_ATTEMPTS})"
-        # fd 200 (run lock) closed: an `ls` stuck in uninterruptible sleep on a
-        # hard NFS mount must not keep the lock after this run is killed.
-        timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A "${path}" >/dev/null 2>&1 200>&- || true
+        path_responds "${path}" || true
         if is_real_mount "${path}" "${fstypes}"; then
             log "[${label}] ${path} mounted via automount"
             return 0
@@ -1161,7 +1212,7 @@ validate_target_config() {
         log "ERROR: target '${name}': REPO ${repo} is neither <backend>:... nor an absolute path"
         ok=1
     fi
-    for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY; do
+    for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY TIMEOUT; do
         value="$(target_var "${name}" "${key}")"
         if [[ -n "${value}" ]] && ! is_uint "${value}"; then
             log "ERROR: target '${name}': TARGET_${name^^}_${key} must be a non-negative integer, got '${value}'"
@@ -1208,8 +1259,15 @@ check_setting_names() {
         preflight_warn "${CONFIG_FILE} sets ${var}, which is not a setting (misspelled?) -- it is ignored"
         if [[ "${var}" == *KEEP* ]]; then
             block_retention "unknown retention setting ${var} in ${CONFIG_FILE}"
+            COPY_ALL="yes"
         fi
     done
+    # E.g. TARGETS="nas b2": nothing would be copied and the run would say OK.
+    # ENABLED_TARGETS="" is a choice, not setting it at all isn't.
+    if ! declare -p ENABLED_TARGETS >/dev/null 2>&1 && printf '%s\n' "${CONFIG_VARS[@]}" | grep -q '^TARGET_.*_TYPE$'; then
+        preflight_warn "${CONFIG_FILE} defines targets but never sets ENABLED_TARGETS -- nothing is copied to them" \
+            "(set ENABLED_TARGETS=\"\" if that is intended)"
+    fi
 }
 
 # sources_ready -- log and return 1 if a source looks unmounted.
@@ -1217,8 +1275,10 @@ sources_ready() {
     local src m rc=0
     for m in "${REQUIRED_MOUNT_LIST[@]}"; do
         # Listing it triggers an idle automount.
-        timeout -k "${TIMEOUT_KILL_AFTER}" "${MOUNT_TRIGGER_TIMEOUT}" ls -A "${m}" >/dev/null 2>&1 200>&- || true
-        if ! is_real_mount "${m}"; then
+        if ! path_responds "${m}"; then
+            log "[local] ERROR: ${m} (REQUIRED_MOUNTS) does not respond (server down?) -- refusing to back up"
+            rc=1
+        elif ! is_real_mount "${m}"; then
             log "[local] ERROR: ${m} (REQUIRED_MOUNTS) is not mounted -- refusing to back up"
             rc=1
         fi
@@ -1382,6 +1442,9 @@ preflight() {
     if [[ -n "${LOCAL_MOUNTPOINT}" ]] && ! is_abs_path "${LOCAL_MOUNTPOINT}"; then
         fail "LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT} must be an absolute path"
     fi
+    if is_abs_path "${LOCAL_REPO}" && ! path_responds "${LOCAL_MOUNTPOINT:-${LOCAL_REPO}}"; then
+        fail "LOCAL_REPO ${LOCAL_REPO} does not respond (dead mount?)"
+    fi
     if [[ -n "${LOCAL_MOUNTPOINT}" ]]; then
         if ! is_real_mount "${LOCAL_MOUNTPOINT}"; then
             fail "LOCAL_MOUNTPOINT ${LOCAL_MOUNTPOINT} is not mounted -- refusing to back up into an unmounted mount point"
@@ -1407,6 +1470,9 @@ preflight() {
         # that retention and parent detection treat as unrelated.
         if ! is_abs_path "${src}"; then
             fail "backup source ${src} must be an absolute path"
+        fi
+        if ! path_responds "${src}"; then
+            fail "backup source ${src} does not respond (dead mount?)"
         fi
         if [[ ! -e "${src}" ]]; then
             fail "backup source ${src} does not exist"
@@ -1484,14 +1550,21 @@ module_snapshot_sanity() (
 )
 
 # shrink_check CAPTURE -- compare the file count of the snapshot just saved
-# with its parent (both ids from restic's own backup output). Prints a
-# message and returns 1 if it dropped by SHRINK_GUARD_PERCENT or more --
-# a nested mount that went away, a partly unmounted share, a deleted
-# directory. Returns 0 if fine or nothing to compare with, 2 (with a
-# message) if restic's output has no snapshot id, i.e. the guard can't work.
+# (id from restic's own backup output) with the last normal one. Prints a
+# message and returns 1 if it dropped by SHRINK_GUARD_PERCENT or more -- a
+# nested mount that went away, a partly unmounted share, a deleted directory.
+# Returns 0 if fine or nothing to compare with, 2 (with a message) if the
+# counts can't be read, i.e. the guard can't work.
+#
+# "Last normal" is STATE_BASELINE, not just the parent: in the second night
+# of an outage the parent is as small as the new snapshot, and retention would
+# go on to replace every good snapshot. Its lines are the count, a hash of
+# BACKUP_SOURCE (other sources are a separate snapshot group, not comparable)
+# and, while retention is held, since when. The parent is used without it.
 shrink_check() {
     local capture="$1"
     local parent new json token last_count="" parent_count="" new_count=""
+    local sources_id base_count="" base_id="" since="" ref="" what
     (( SHRINK_GUARD_PERCENT > 0 )) || return 0
     parent="$(grep -o 'using parent snapshot [0-9a-f]*' "${capture}" | tail -n 1 | awk '{print $4}')"
     new="$(grep -o 'snapshot [0-9a-f]* saved' "${capture}" | tail -n 1 | awk '{print $2}')"
@@ -1499,29 +1572,59 @@ shrink_check() {
         printf "no snapshot id in restic's output (--quiet or --json in BACKUP_EXTRA_ARGS, or a full temp dir?)"
         return 2
     fi
-    [[ -n "${parent}" ]] || return 0
     json="$("${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" --no-lock \
-        snapshots --json "${parent}" "${new}" 2>/dev/null)" || return 0
+        snapshots --json ${parent:+"${parent}"} "${new}" 2>/dev/null)"
     # Each snapshot object has its summary (total_files_processed) before
     # its short_id.
     while IFS= read -r token; do
         case "${token}" in
             '"total_files_processed":'*) last_count="${token#*:}" ;;
             '"short_id":'*)
-                [[ "${token}" == *"\"${parent}"* ]] && parent_count="${last_count}"
+                [[ -n "${parent}" && "${token}" == *"\"${parent}"* ]] && parent_count="${last_count}"
                 [[ "${token}" == *"\"${new}"* ]] && new_count="${last_count}"
                 last_count=""
                 ;;
         esac
     done < <(grep -o '"total_files_processed":[0-9]*\|"short_id":"[0-9a-f]*"' <<< "${json}")
-    [[ -n "${parent_count}" && -n "${new_count}" ]] && (( parent_count > 0 )) || return 0
-    if (( new_count * 100 <= parent_count * (100 - SHRINK_GUARD_PERCENT) )); then
-        printf 'snapshot %s has %s files, its parent %s had %s (down %s%%, SHRINK_GUARD_PERCENT=%s)' \
-            "${new}" "${new_count}" "${parent}" "${parent_count}" \
-            "$(( (parent_count - new_count) * 100 / parent_count ))" "${SHRINK_GUARD_PERCENT}"
+    if [[ -z "${new_count}" ]]; then
+        printf 'the file count of snapshot %s could not be read' "${new}"
+        return 2
+    fi
+
+    sources_id="$(printf '%s\n' "${SOURCES[@]}" | sha256sum | cut -c 1-16)"
+    if [[ -n "${STATE_BASELINE}" && -e "${STATE_BASELINE}" ]]; then
+        { read -r base_count; read -r base_id; read -r since; } < "${STATE_BASELINE}"
+    fi
+    if [[ "${base_id}" == "${sources_id}" ]] && is_uint "${base_count}"; then
+        ref="${base_count}"
+        what="the last normal one"
+    else
+        ref="${parent_count:-0}"
+        since=""
+        what="its parent ${parent}"
+    fi
+    if (( ref > 0 && new_count * 100 <= ref * (100 - SHRINK_GUARD_PERCENT) )); then
+        printf 'snapshot %s has %s files, %s had %s (down %s%%, SHRINK_GUARD_PERCENT=%s)' \
+            "${new}" "${new_count}" "${what}" "${ref}" \
+            "$(( (ref - new_count) * 100 / ref ))" "${SHRINK_GUARD_PERCENT}"
+        [[ -z "${since}" ]] || printf ', since %s' "${since}"
+        baseline_write "${ref}" "${sources_id}" "${since:-$(now_ts)}" \
+            || printf '. This could NOT be saved: the next run may prune'
         return 1
     fi
+    if ! baseline_write "${new_count}" "${sources_id}" ""; then
+        printf 'the file count could not be saved in STATE_DIR'
+        return 2
+    fi
     return 0
+}
+
+# baseline_write COUNT SOURCES_ID HELD_SINCE -- replace STATE_BASELINE
+# atomically: a half-written one would be ignored and the hold with it.
+baseline_write() {
+    [[ -n "${STATE_BASELINE}" ]] || return 0    # no STATE_DIR; already warned about
+    ( umask 077; printf '%s\n' "$@" > "${STATE_BASELINE}.new" \
+        && mv -f -- "${STATE_BASELINE}.new" "${STATE_BASELINE}" ) 2>/dev/null
 }
 
 module_local_backup() (
@@ -1582,8 +1685,11 @@ module_local_backup() (
             ;;
         *)
             log "[local] ERROR: restic backup failed (exit ${backup_rc})"
+            module_rc="${RC_FAIL}"
+            grep -qiE 'no space left on device|disk quota exceeded' "${RUN_CAPTURE:-/dev/null}" \
+                && module_rc="${RC_NOSPACE}"
             rm -f "${RUN_CAPTURE}"
-            return "${RC_FAIL}"
+            return "${module_rc}"
             ;;
     esac
 
@@ -1593,10 +1699,8 @@ module_local_backup() (
         log "[local] WARNING: the shrink guard could not run: ${shrink_msg} -- fix that, or set SHRINK_GUARD_PERCENT=0"
         module_rc="${RC_WARN}"
     elif (( shrink_rc != 0 )); then
-        # Kept until the run is reported, in case it is killed before that.
-        [[ -n "${STATE_SHRUNK}" ]] && printf '%s\n' "${shrink_msg}" 2>/dev/null > "${STATE_SHRUNK}"
-        log "[local] WARNING: ${shrink_msg}. Retention is SKIPPED on every repository this run. If the" \
-            "shrink is intended (data deleted, sources changed), it clears on the next run."
+        log "[local] WARNING: ${shrink_msg}. Retention is SKIPPED on every repository this run, and until the" \
+            "files are back. If they were removed on purpose, run: $0 --accept-shrink ${CONFIG_FILE}"
         module_rc="${RC_SHRUNK}"
     fi
     rm -f "${RUN_CAPTURE}"
@@ -1619,7 +1723,7 @@ module_target() (
     set +e
     local name="$1"
     local type repo password_file env_file mountpoint fstypes recover check restore_test
-    local module_rc="${RC_OK}" retention_rc id mark have
+    local module_rc="${RC_OK}" retention_rc limit id mark have
     local -a keep_values=() keep_args=() copy_ids=()
 
     type="$(target_var "${name}" TYPE)"
@@ -1631,7 +1735,12 @@ module_target() (
     recover="$(target_var "${name}" AUTOMOUNT_RECOVER no)"
     check="$(target_var "${name}" CHECK no)"
     restore_test="$(target_var "${name}" RESTORE_TEST yes)"
+    limit="$(target_var "${name}" TIMEOUT 0)"
     [[ "${type}" == "path" ]] || { mountpoint=""; fstypes=""; }
+    if (( limit > 0 )); then
+        # shellcheck disable=SC2030  # for this module only, on purpose
+        RESTIC_RUN=(timeout -k "${TIMEOUT_KILL_AFTER}" "${limit}" "${RESTIC_BIN}")
+    fi
 
     log "--- [${name}] Target '${name}' (type ${type}): ${repo} ---"
 
@@ -1643,6 +1752,10 @@ module_target() (
         path)
             if [[ -n "${mountpoint}" ]] && ! ensure_mount "${name}" "${mountpoint}" "${fstypes}" "${recover}"; then
                 log "[${name}] ERROR: refusing to touch ${repo} -- its mount is not available"
+                return "${RC_FAIL}"
+            fi
+            if ! path_responds "${mountpoint:-${repo}}"; then
+                log "[${name}] ERROR: ${mountpoint:-${repo}} does not respond (server down?) -- skipping this target"
                 return "${RC_FAIL}"
             fi
             ;;
@@ -1677,10 +1790,10 @@ module_target() (
     mapfile -d '' keep_args < <(retention_args "${keep_values[@]}")
 
     # Copy only what this target's retention would keep (see copy_selection).
-    # Everything is copied if there is no retention, if retention is blocked
-    # (with a wrong clock the policy would drop the new snapshot), or if the
-    # policy can't be evaluated.
-    if (( ${#keep_args[@]} > 0 )) && [[ "${RETENTION_BLOCKED}" != "yes" ]]; then
+    # Everything is copied if there is no retention, if the policy can't be
+    # trusted (COPY_ALL: with a wrong clock it would drop the new snapshot),
+    # or if it can't be evaluated.
+    if (( ${#keep_args[@]} > 0 )) && [[ "${COPY_ALL}" != "yes" ]]; then
         # "oldest" extras only seed an empty target: one with history has an
         # older snapshot in that role and would prune them again.
         have="$(latest_snapshots "${repo}" "${password_file}" --host "${RESTIC_HOST}")"
@@ -1700,7 +1813,7 @@ module_target() (
     fi
 
     log "[${name}] Copying snapshots ..."
-    if ! run_logged "${RESTIC_BIN}" "${RETRY_LOCK_ARGS[@]}" copy \
+    if ! run_logged "${RESTIC_RUN[@]}" "${RETRY_LOCK_ARGS[@]}" copy \
         --from-repo "${LOCAL_REPO}" \
         --from-password-file "${LOCAL_PASSWORD_FILE}" \
         -r "${repo}" \
@@ -1738,7 +1851,7 @@ module_target() (
 
     if [[ "${check}" == "yes" ]]; then
         log "[${name}] Running repository structure check ..."
-        if ! run_logged "${RESTIC_BIN}" -r "${repo}" --password-file "${password_file}" \
+        if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" \
             "${RETRY_LOCK_ARGS[@]}" check; then
             log "[${name}] ERROR: repository check failed"
             return "${RC_FAIL}"
@@ -1752,7 +1865,8 @@ module_target() (
 # temp files). Returns 1 if it can't be read.
 dump_sha256() {
     local sum
-    sum="$("${RESTIC_BIN}" -r "$1" --password-file "$2" --no-lock dump \
+    # shellcheck disable=SC2031
+    sum="$("${RESTIC_RUN[@]}" -r "$1" --password-file "$2" --no-lock dump \
         --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" latest "${RESTORE_TEST_FILE}" 2>/dev/null \
         | sha256sum; exit "${PIPESTATUS[0]}")" || return 1
     printf '%s' "${sum%% *}"
@@ -1818,6 +1932,28 @@ if [[ "${MODE}" == "backup" ]]; then
 fi
 trap 'on_exit $?' EXIT
 
+# ---- Accept a shrink -------------------------------------------------------------
+if [[ "${MODE}" == "accept-shrink" ]]; then
+    if (( ${#CONFIG_ERRORS[@]} > 0 )); then
+        echo "ERROR: ${CONFIG_FILE} did not load cleanly: ${CONFIG_ERRORS[*]}" >&2
+        exit 1
+    fi
+    # A run in progress would write the old count back.
+    if [[ -e "${LOCK_FILE}" ]] && ! flock -n "${LOCK_FILE}" true; then
+        echo "ERROR: a backup is running -- try again when it is done" >&2
+        exit 1
+    fi
+    baseline="$(state_path files)"
+    if [[ -z "$(sed -n 3p "${baseline}" 2>/dev/null)" ]]; then
+        echo "Nothing to accept: retention is not on hold for ${CONFIG_FILE}."
+        exit 0
+    fi
+    # Without it the next run compares with its parent, the small snapshot.
+    rm -f -- "${baseline}"
+    log "Shrink accepted (--accept-shrink): the next run takes the current state as normal"
+    exit 0
+fi
+
 preflight
 
 # ---- Validate mode -------------------------------------------------------------
@@ -1866,7 +2002,7 @@ if ! flock -n 200; then
 fi
 
 log "===== Starting restic backup (restic-backup.sh ${SCRIPT_VERSION}, host ${RESTIC_HOST}) ====="
-healthcheck_ping "/start"
+healthcheck_ping "/start" || true
 state_init
 if [[ "${PREFLIGHT_WARNED}" == "yes" ]]; then
     record_module "preflight" "${RC_WARN}"
@@ -1887,6 +2023,7 @@ fi
 rc=0; run_module module_snapshot_sanity || rc=$?
 if (( rc == RC_CLOCK )); then
     block_retention "the system clock is behind the newest snapshot (see the [sanity] warning)"
+    COPY_ALL="yes"
     record_module "snapshot sanity (clock)" "${RC_WARN}"
 elif (( rc != RC_OK )); then
     record_module "snapshot sanity" "${RC_WARN}"
@@ -1894,8 +2031,15 @@ fi
 
 rc=0; run_module module_local_backup || rc=$?
 if (( rc == RC_SHRUNK )); then
-    block_retention "the new snapshot is much smaller than the previous one (see the [local] warning)"
+    block_retention "the new snapshot is much smaller than the last normal one (see the [local] warning)"
     rc="${RC_WARN}"
+fi
+# A full disk stays full unless retention runs: every later backup would fail.
+# Safe without a new snapshot, as forget keeps the newest ones of each tier.
+disk_full="no"
+if (( rc == RC_NOSPACE )); then
+    disk_full="yes"
+    rc="${RC_FAIL}"
 fi
 record_module "local backup" "${rc}"
 local_backup_rc="${rc}"
@@ -1912,7 +2056,7 @@ done
 # Local retention last: a target that is unreachable for longer than the
 # local retention window would otherwise never receive the snapshots pruned
 # meanwhile (a permanent gap in its history, e.g. lost offsite monthlies).
-if (( local_backup_rc != RC_OK && local_backup_rc != RC_WARN )); then
+if (( local_backup_rc != RC_OK && local_backup_rc != RC_WARN )) && [[ "${disk_full}" != "yes" ]]; then
     record_module "local retention" "${RC_SKIP}" "local backup failed"
 elif [[ "${target_failed}" == "yes" && "${LOCAL_RETENTION_WAITS_FOR_TARGETS}" == "yes" ]]; then
     log "[local] Retention skipped: a target failed, keeping local snapshots until every target has copied them" \
@@ -1969,6 +2113,4 @@ $(log_tail 60)
 EOF
 )"
 notify "${status}" "${subject}" "${report_body}"
-# The shrink warning has been reported; the next run may prune again.
-[[ -n "${STATE_SHRUNK}" ]] && rm -f -- "${STATE_SHRUNK}"
 exit "${exit_code}"
