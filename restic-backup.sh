@@ -1741,6 +1741,18 @@ module_local_backup() (
     return "${module_rc}"
 )
 
+# module_free_space -- the backup ran out of space: delete the data it left
+# behind. `forget --prune` does that only if it also removes a snapshot, which
+# it usually does not when there is no new one. No snapshot is touched, so this
+# is safe while retention is on hold. Without repacking, which writes first.
+module_free_space() (
+    set +e
+    log "[local] Disk full -- removing what the failed backup left behind ..."
+    run_logged "${RESTIC_BIN}" -r "${LOCAL_REPO}" --password-file "${LOCAL_PASSWORD_FILE}" \
+        "${RETRY_LOCK_ARGS[@]}" prune --max-repack-size 0 \
+        || log "[local] WARNING: that failed -- free some space on the local disk by hand"
+)
+
 # module_local_retention -- forget/prune on the local repo. Runs after the
 # targets so that every reachable target has copied a snapshot before it
 # can be pruned locally.
@@ -2077,7 +2089,8 @@ fi
 disk_full="no"
 if (( rc == RC_NOSPACE )); then
     disk_full="yes"
-    PRUNE_ARGS=(--max-repack-size 0)    # only delete: repacking writes first
+    PRUNE_ARGS=(--max-repack-size 0)
+    run_module module_free_space || true
     rc="${RC_FAIL}"
 fi
 use_spare_tmp

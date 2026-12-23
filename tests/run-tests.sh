@@ -73,6 +73,7 @@ sub=""
 for a in "\$@"; do case "\$a" in backup|copy|forget|check|init|cat) sub="\$a"; break;; esac; done
 echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
 if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
+if [[ "\${sub}" == backup && -e "${T}/no_space" ]]; then echo "Fatal: no space left on device" >&2; exit 1; fi
 if [[ "\${sub}" == copy && -e "${T}/slow_copy" ]]; then exec sleep 60; fi
 if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30 & echo \$! > "${T}/sleep.pid"; wait; fi
 exec "${REAL_RESTIC}" "\$@"
@@ -1043,11 +1044,27 @@ test_full_disk_recovers() {
     done
     assert_log "no space left on device"
     mount_tmpfs "${T}/targets/nas"
-    run_backup
-    assert_rc 1
+    run_backup    # may still fail, but frees space
     assert_log "[local] Retention/prune complete."
     run_backup
     assert_rc 0
+}
+
+test_leftovers_of_full_disk_removed() {
+    # A backup that ran out of space leaves packs no snapshot uses. `forget
+    # --prune` ignored them when there was no snapshot to forget. Target down.
+    new_env "${FUNCNAME[0]}"
+    add_target nas "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas"
+    run_backup
+    local id pack
+    id="$(head -c 1M /dev/urandom | tee "${T}/pack" | sha256sum | cut -c 1-64)"
+    pack="${T}/local-repo/data/${id:0:2}/${id}"
+    mkdir -p "${pack%/*}"; mv "${T}/pack" "${pack}"
+    touch "${T}/no_space"
+    run_backup
+    assert_rc 1
+    [[ ! -e "${pack}" ]] || fail_check "leftover pack is still there"
+    assert_eq "$(snapshot_count "${T}/local-repo")" 1 "local snapshots (untouched)"
 }
 
 test_undelivered_report_mentioned_by_next_run() {
