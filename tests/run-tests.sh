@@ -922,6 +922,27 @@ test_shrink_hold_lasts_until_files_are_back() {
     assert_eq "$(snapshot_count "${T}/local-repo")" 1 "retention resumes"
 }
 
+test_shrink_hold_survives_failed_backup() {
+    # Night 3 of an outage: the backup itself fails, so there is no new
+    # snapshot to compare. The targets must still not prune.
+    new_env "${FUNCNAME[0]}"
+    add_target t 'KEEP_DAILY=1'
+    local i
+    for i in {1..10}; do echo "${i}" > "${T}/src/docs/f${i}"; done
+    run_backup
+    rm -rf "${T}/src/docs"
+    run_backup
+    rm -f "${T}/src/b.txt"
+    run_backup
+    assert_rc 1
+    assert_log "is an empty directory"
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 2 "target snapshots (none pruned)"
+    # Guard switched off: no hold either.
+    cfg 'SHRINK_GUARD_PERCENT=0'
+    run_backup
+    assert_eq "$(snapshot_count "${T}/targets/t" "${T}/etc/target.pass")" 1 "target snapshots with the guard off"
+}
+
 test_accept_shrink() {
     new_env "${FUNCNAME[0]}"
     local i

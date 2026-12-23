@@ -1627,6 +1627,12 @@ baseline_write() {
         && mv -f -- "${STATE_BASELINE}.new" "${STATE_BASELINE}" ) 2>/dev/null
 }
 
+# shrink_held -- true while the shrink guard holds retention (line 3 of
+# STATE_BASELINE, see shrink_check).
+shrink_held() {
+    (( SHRINK_GUARD_PERCENT > 0 )) && [[ -n "${STATE_BASELINE}" && -n "$(sed -n 3p "${STATE_BASELINE}" 2>/dev/null)" ]]
+}
+
 module_local_backup() (
     set +e
     local src name path pattern
@@ -2033,6 +2039,10 @@ rc=0; run_module module_local_backup || rc=$?
 if (( rc == RC_SHRUNK )); then
     block_retention "the new snapshot is much smaller than the last normal one (see the [local] warning)"
     rc="${RC_WARN}"
+elif shrink_held; then
+    # No new file count (e.g. the backup failed), so an earlier run's hold
+    # stands: the targets would prune the good snapshots.
+    block_retention "an earlier snapshot was much smaller than the last normal one, and this run could not tell if the files are back"
 fi
 # A full disk stays full unless retention runs: every later backup would fail.
 # Safe without a new snapshot, as forget keeps the newest ones of each tier.
