@@ -1028,15 +1028,16 @@ test_target_timeout() {
 
 test_full_disk_recovers() {
     # Local retention waited for a target until the disk was full. It was
-    # skipped after a failed backup, so nothing ever freed any space.
+    # skipped after a failed backup, so nothing ever freed any space. restic's
+    # temp files are on that disk too, so without other space no copy works.
     new_env "${FUNCNAME[0]}"
     mkdir -p "${T}/disk" "${T}/targets/nas"
-    mount -t tmpfs -o size=60m tmpfs "${T}/disk"
+    mount -t tmpfs -o size=70m tmpfs "${T}/disk"
     MOUNTS+=("${T}/disk")
     add_target nas "TARGET_NAS_REPO=${T}/targets/nas/repo" "TARGET_NAS_MOUNTPOINT=${T}/targets/nas" \
-        "LOCAL_REPO=${T}/disk/repo" 'KEEP_DAILY=1'
+        "LOCAL_REPO=${T}/disk/repo" "LOCAL_TMP=${T}/disk/tmp" 'KEEP_DAILY=1'
     local _
-    for _ in 1 2 3 4; do
+    for _ in 1 2 3 4 5; do
         head -c 18M /dev/urandom > "${T}/src/big"
         run_backup
     done

@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.0"
+readonly SCRIPT_VERSION="2.3.1"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -340,6 +340,10 @@ PREFLIGHT_WARNED="no"
 # "yes" once this run has been reported (see on_exit).
 REPORTED="no"
 # PID of the module subshell currently running (see run_module).
+# Temp dir on another disk while the local one is full (see on_disk_full).
+SPARE_TMP=""
+# Extra options for `forget --prune`.
+declare -a PRUNE_ARGS=()
 MODULE_PID=""
 # STATE_DIR files, set by state_init when STATE_DIR is usable.
 STATE_RUNNING=""   # exists while a run is in progress
@@ -641,6 +645,7 @@ $(log_tail 40)"
     # Reported, so the next run need not mention it.
     [[ -n "${STATE_RUNNING}" ]] && rm -f -- "${STATE_RUNNING}"
     [[ -n "${RUN_LOG}" ]] && rm -f -- "${RUN_LOG}" "${RUN_LOG}.backup"
+    [[ -n "${SPARE_TMP}" ]] && rm -rf -- "${SPARE_TMP}"
     exit "${status}"
 }
 
@@ -914,6 +919,17 @@ retention_args() {
     done
 }
 
+# on_disk_full -- the backup failed for lack of space. restic's temp files are
+# usually on that disk, so every copy would fail too, and retention would wait
+# for the targets forever: use another disk for them. And let prune only delete:
+# repacking writes first.
+on_disk_full() {
+    SPARE_TMP="$(mktemp -d /var/tmp/restic-backup.XXXXXX 2>/dev/null || mktemp -d /tmp/restic-backup.XXXXXX 2>/dev/null)" \
+        || SPARE_TMP=""
+    [[ -z "${SPARE_TMP}" ]] || export TMPDIR="${SPARE_TMP}"
+    PRUNE_ARGS=(--max-repack-size 0)
+}
+
 # apply_retention LABEL REPO PASSWORD_FILE DAILY WEEKLY MONTHLY YEARLY
 # Returns RC_OK, RC_FAIL, or RC_WARN if skipped because REPO holds a snapshot
 # from the future. module_snapshot_sanity only sees the local repo; a target
@@ -954,7 +970,7 @@ apply_retention() {
     if ! run_logged "${RESTIC_RUN[@]}" -r "${repo}" --password-file "${password_file}" \
         "${RETRY_LOCK_ARGS[@]}" forget \
         --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" \
-        "${keep_args[@]}" --prune; then
+        "${keep_args[@]}" --prune "${PRUNE_ARGS[@]}"; then
         log "[${label}] ERROR: retention/prune failed"
         return 1
     fi
@@ -2049,6 +2065,7 @@ fi
 disk_full="no"
 if (( rc == RC_NOSPACE )); then
     disk_full="yes"
+    on_disk_full
     rc="${RC_FAIL}"
 fi
 record_module "local backup" "${rc}"

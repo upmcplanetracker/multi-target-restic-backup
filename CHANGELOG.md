@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.1
+
+Both faults are in 2.3.0; each has a regression test that fails there.
+
+### Fixed -- silent data loss
+- **During a shrink-guard hold, a run whose backup failed still pruned the targets.** With no new file count to compare, the hold was not applied, so the snapshots it protects could be deleted. The saved hold now applies until a run finds the files back.
+
+### Fixed -- failing work
+- **A full local disk still stayed full if `LOCAL_TMP` is on it** (as in the four-target example): the copies failed for lack of temp space, and local retention waits for the targets. After an out-of-space backup, restic's temp files now go to `/var/tmp` or `/tmp`, and prune only deletes, without repacking.
+
 ## 2.3.0
 
 Boundary hardening, fourth pass. Every item was reproduced on 2.2.0 and has a
