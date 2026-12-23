@@ -8,7 +8,7 @@ Both faults are in 2.3.0; each has a regression test that fails there.
 - **During a shrink-guard hold, a run whose backup failed still pruned the targets.** With no new file count to compare, the hold was not applied, so the snapshots it protects could be deleted. The saved hold now applies until a run finds the files back.
 
 ### Fixed -- failing work
-- **A full local disk still stayed full if `LOCAL_TMP` is on it** (as in the four-target example): the copies failed for lack of temp space, and local retention waits for the targets. After an out-of-space backup, restic's temp files now go to `/var/tmp` or `/tmp`, and prune only deletes, without repacking.
+- **A full local disk still stayed full if `LOCAL_TMP` is on it** (as in the four-target example): the copies failed for lack of temp space, and local retention waits for the targets. With less than 1 GiB free there, restic's temp files now go to `/var/tmp` or `/tmp`, and after an out-of-space backup prune only deletes, without repacking.
 
 ## 2.3.0
 

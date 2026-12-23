@@ -340,7 +340,7 @@ PREFLIGHT_WARNED="no"
 # "yes" once this run has been reported (see on_exit).
 REPORTED="no"
 # PID of the module subshell currently running (see run_module).
-# Temp dir on another disk while the local one is full (see on_disk_full).
+# Temp dir on another disk while the local one is full (see use_spare_tmp).
 SPARE_TMP=""
 # Extra options for `forget --prune`.
 declare -a PRUNE_ARGS=()
@@ -919,15 +919,27 @@ retention_args() {
     done
 }
 
-# on_disk_full -- the backup failed for lack of space. restic's temp files are
-# usually on that disk, so every copy would fail too, and retention would wait
-# for the targets forever: use another disk for them. And let prune only delete:
-# repacking writes first.
-on_disk_full() {
-    SPARE_TMP="$(mktemp -d /var/tmp/restic-backup.XXXXXX 2>/dev/null || mktemp -d /tmp/restic-backup.XXXXXX 2>/dev/null)" \
-        || SPARE_TMP=""
-    [[ -z "${SPARE_TMP}" ]] || export TMPDIR="${SPARE_TMP}"
-    PRUNE_ARGS=(--max-repack-size 0)
+# free_kib DIR -- free space on DIR's disk; empty if unknown.
+free_kib() {
+    df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print $4}'
+}
+
+# use_spare_tmp -- if restic's temp dir has less than 1 GiB free, use another
+# disk for the rest of the run. It is usually on the local repo's disk; once
+# that is nearly full every copy fails, and local retention, the only thing that
+# frees space, waits for the targets forever.
+use_spare_tmp() {
+    local now dir
+    now="$(free_kib "${TMPDIR:-/tmp}")" || now=""
+    [[ -n "${now}" ]] && (( now < 1048576 )) || return 0
+    for dir in /var/tmp /tmp; do
+        (( $(free_kib "${dir}") + 0 > now )) || continue
+        SPARE_TMP="$(mktemp -d "${dir}/restic-backup.XXXXXX" 2>/dev/null)" || { SPARE_TMP=""; continue; }
+        log "Only $(( now / 1024 )) MiB free in ${TMPDIR:-/tmp} -- using ${SPARE_TMP} for restic's temp files"
+        export TMPDIR="${SPARE_TMP}"
+        return 0
+    done
+    log "WARNING: only $(( now / 1024 )) MiB free in ${TMPDIR:-/tmp}, and neither /var/tmp nor /tmp can be used instead"
 }
 
 # apply_retention LABEL REPO PASSWORD_FILE DAILY WEEKLY MONTHLY YEARLY
@@ -2065,9 +2077,10 @@ fi
 disk_full="no"
 if (( rc == RC_NOSPACE )); then
     disk_full="yes"
-    on_disk_full
+    PRUNE_ARGS=(--max-repack-size 0)    # only delete: repacking writes first
     rc="${RC_FAIL}"
 fi
+use_spare_tmp
 record_module "local backup" "${rc}"
 local_backup_rc="${rc}"
 
