@@ -19,7 +19,7 @@ abused), please just open a
 Since this project doesn't handle sensitive data beyond what's in your
 own local config (repository passwords, cloud credentials -- all of
 which stay on your machine; the script only sends run reports, which
-contain log lines but never secrets, to the email address,
+contain log lines with passwords in URLs masked, to the email address,
 `HEALTHCHECK_URL` or `NOTIFY_CMD` you configure), public disclosure via a normal issue is fine for
 essentially any finding. If you're ever unsure whether something is
 sensitive enough to warrant more caution before posting publicly, use
