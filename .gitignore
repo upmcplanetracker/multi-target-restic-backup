@@ -1,0 +1,8 @@
+# Your own config and credentials don't belong in the repository.
+/*.env
+!/.env.example
+/*.pass
+
+# Test downloads
+*.whl
+*.bz2
