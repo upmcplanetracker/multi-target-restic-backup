@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.3.2
+
+No breaking changes. Both leaks were reproduced on 2.3.1 and share a regression test.
+
+### Security
+- **A password in a repository URL was written to the log and every report** (`TARGET_X_REPO=rest:https://user:password@host/...`): mail, `NOTIFY_CMD` and the healthcheck server got it. It is now shown as `***`. If you use such a URL, change that password, clean `LOG_FILE` and its rotated copies, and set `RESTIC_REST_USERNAME` / `RESTIC_REST_PASSWORD` in the target's `ENV_FILE` instead: a URL is also visible in the process list.
+- **A failed ping logged the full `HEALTHCHECK_URL`**, and whoever knows it can report this machine as healthy. Only the server is shown now.
+
+### Fixed
+- The warning for "targets defined but `ENABLED_TARGETS` never set" could be lost to a race (`grep -q` in a pipe).
+
 ## 2.3.1
 
 Both faults are in 2.3.0; each has a regression test that fails there.

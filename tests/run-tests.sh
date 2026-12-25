@@ -678,6 +678,29 @@ EOF
     assert_eq "$(sed -n 2p "${T}/curl.log")" "https://hc.example/abc?rid=1" "success ping URL"
 }
 
+test_no_url_password_or_ping_key_in_reports() {
+    new_env "${FUNCNAME[0]}"
+    printf '#!/usr/bin/env bash\ncat >/dev/null; exit 7\n' > "${T}/bin/curl"
+    chmod 755 "${T}/bin/curl"
+    # Nothing listens on port 1: the target fails and every channel reports it.
+    cfg 'ENABLED_TARGETS="web"' 'TARGET_WEB_TYPE=url' "TARGET_WEB_PASSWORD_FILE=${T}/etc/target.pass" \
+        "TARGET_WEB_REPO='rest:http://bob:s3cr:et@pw@127.0.0.1:1/host'" 'TARGET_WEB_TIMEOUT=5' \
+        "HEALTHCHECK_URL='https://me:hcpass@hc.example/ping-key?rid=q-key'"
+    run_backup
+    assert_notify failure
+    assert_log "rest:http://bob:***@127.0.0.1:1/host"
+    assert_log "server https://hc.example)"
+    run_backup --validate
+    assert_log "rest:http://bob:***@127.0.0.1:1/host"
+    local f secret
+    for f in log/backup.log stdout mail.out notify.body; do
+        [[ -s "${T}/${f}" ]] || fail_check "${f} is empty"
+        for secret in s3cr et@pw ping-key q-key hcpass; do
+            ! grep -qF -- "${secret}" "${T}/${f}" || fail_check "${f} contains '${secret}'"
+        done
+    done
+}
+
 test_inherited_credentials_warn() {
     new_env "${FUNCNAME[0]}"
     env -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID=leak \

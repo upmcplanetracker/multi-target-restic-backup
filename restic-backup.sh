@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.1"
+readonly SCRIPT_VERSION="2.3.2"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -361,12 +361,24 @@ now_ts() {
     date '+%Y-%m-%d %H:%M:%S %z'
 }
 
+# mask_secrets TEXT -- TEXT with the password in any scheme://user:password@host
+# hidden. A repository may be given that way (rest:https://...), and the log
+# ends up in reports, which leave this machine. restic masks its own output.
+mask_secrets() {
+    if [[ "$1" == *://*:*@* ]]; then
+        sed -E 's#(://[^/@:[:space:]]*):[^/[:space:]]*@#\1:***@#g' <<<"$1" 2>/dev/null \
+            || printf '(message left out: its password could not be masked)\n'
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 # log MESSAGE -- timestamped, to stdout and (in backup mode) LOG_FILE.
 # `|| true`: a logging failure (disk full, unwritable log) must never be
 # what aborts the script before the real problem gets reported.
 log() {
     local line
-    line="[$(now_ts)] $*"
+    line="[$(now_ts)] $(mask_secrets "$*")"
     if [[ "${MODE}" == "validate" ]]; then
         printf '%s\n' "${line}"
     else
@@ -449,6 +461,13 @@ send_email() {
     fi
 }
 
+# url_server URL -- scheme and host of URL, without any login.
+url_server() {
+    local host="${1#*://}"
+    host="${host%%[/?#]*}"
+    printf '%s' "${1%%://*}://${host##*@}"
+}
+
 # healthcheck_ping SUFFIX [BODY] -- healthchecks.io-style ping. SUFFIX is
 # "/start", "" (success) or "/fail". Returns 1 if it did not get through.
 healthcheck_ping() {
@@ -469,7 +488,8 @@ healthcheck_ping() {
     url="${base%/}${suffix}${query}"
     if ! printf '%s' "${body:0:100000}" | curl -fsS -m 10 --retry 3 -o /dev/null \
         --data-binary @- "${url}" 2>/dev/null 200>&-; then
-        log "WARNING: healthcheck ping failed (${url})"
+        # Not the path: whoever knows it can ping for this machine.
+        log "WARNING: healthcheck ping failed (${suffix:-success}; server $(url_server "${url}"))"
         return 1
     fi
 }
@@ -536,7 +556,8 @@ notify() {
 # fail MESSAGE -- preflight only (no module has run yet): report and exit.
 # Never call this from inside a module.
 fail() {
-    local msg="$1"
+    local msg
+    msg="$(mask_secrets "$1")"
     log "ERROR: ${msg}"
     if [[ "${MODE}" == "validate" ]]; then
         exit 1
@@ -1292,7 +1313,7 @@ check_setting_names() {
     done
     # E.g. TARGETS="nas b2": nothing would be copied and the run would say OK.
     # ENABLED_TARGETS="" is a choice, not setting it at all isn't.
-    if ! declare -p ENABLED_TARGETS >/dev/null 2>&1 && printf '%s\n' "${CONFIG_VARS[@]}" | grep -q '^TARGET_.*_TYPE$'; then
+    if ! declare -p ENABLED_TARGETS >/dev/null 2>&1 && grep -q '^TARGET_.*_TYPE$' < <(printf '%s\n' "${CONFIG_VARS[@]}"); then
         preflight_warn "${CONFIG_FILE} defines targets but never sets ENABLED_TARGETS -- nothing is copied to them" \
             "(set ENABLED_TARGETS=\"\" if that is intended)"
     fi
