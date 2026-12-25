@@ -668,7 +668,8 @@ test_healthcheck_query_string() {
     new_env "${FUNCNAME[0]}"
     cat > "${T}/bin/curl" <<EOF
 #!/usr/bin/env bash
-cat >/dev/null; echo "\${@: -1}" >> "${T}/curl.log"
+cat >/dev/null; echo "\$*" >> "${T}/curl.args"
+sed -n 's/^url = "\(.*\)"\$/\1/p' "\${@: -1}" >> "${T}/curl.log"
 EOF
     chmod 755 "${T}/bin/curl"
     cfg "HEALTHCHECK_URL='https://hc.example/abc/?rid=1'"
@@ -676,6 +677,7 @@ EOF
     assert_rc 0
     assert_eq "$(sed -n 1p "${T}/curl.log")" "https://hc.example/abc/start?rid=1" "start ping URL"
     assert_eq "$(sed -n 2p "${T}/curl.log")" "https://hc.example/abc?rid=1" "success ping URL"
+    ! grep -q 'hc.example' "${T}/curl.args" || fail_check "the ping URL is in the process list"
 }
 
 test_no_url_password_or_ping_key_in_reports() {

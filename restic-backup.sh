@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.2"
+readonly SCRIPT_VERSION="2.3.3"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -486,8 +486,12 @@ healthcheck_ping() {
     local base="${HEALTHCHECK_URL%%\?*}" query="" url
     [[ "${HEALTHCHECK_URL}" == *\?* ]] && query="?${HEALTHCHECK_URL#*\?}"
     url="${base%/}${suffix}${query}"
+    # The URL goes in a config file (escaped for curl): as an argument, any
+    # local user could read it with `ps` while the ping runs.
+    local quoted="${url//\\/\\\\}"
+    quoted="${quoted//\"/\\\"}"
     if ! printf '%s' "${body:0:100000}" | curl -fsS -m 10 --retry 3 -o /dev/null \
-        --data-binary @- "${url}" 2>/dev/null 200>&-; then
+        --data-binary @- -K <(printf 'url = "%s"\n' "${quoted}") 2>/dev/null 200>&-; then
         # Not the path: whoever knows it can ping for this machine.
         log "WARNING: healthcheck ping failed (${suffix:-success}; server $(url_server "${url}"))"
         return 1

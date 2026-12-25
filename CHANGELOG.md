@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.3
+
+No breaking changes.
+
+### Security
+- `HEALTHCHECK_URL` is no longer an argument of `curl`, where any local user could read it with `ps` during a ping. Whoever knows it can report this machine as healthy.
+
+### Fixed
+- Removed 12 Python packages (`.whl`, 3.4 MB) that 2.3.2 added to the repository by mistake. Nothing used them.
+
 ## 2.3.2
 
 No breaking changes. Both leaks were reproduced on 2.3.1 and share a regression test.
