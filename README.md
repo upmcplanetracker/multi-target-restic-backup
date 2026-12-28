@@ -77,6 +77,7 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `ONE_FILE_SYSTEM` | `yes` | `--one-file-system` |
 | `BACKUP_EXTRA_ARGS` | — | Array of extra `restic backup` flags (`--dry-run` and `--host` are refused) |
 | `REQUIRED_MOUNTS` | — | Array of mount points the source data lives on; the backup is refused unless all are really mounted |
+| `export RESTIC_COMPRESSION=max` etc. | — | Variables for restic itself (also `RESTIC_PACK_SIZE`, `GOMAXPROCS`, ...) need `export`, or restic never sees them |
 | `RESTIC_TAG` / `RESTIC_HOST` | `daily` / `uname -n` | Snapshot tag and host; retention and copies are scoped to these. Set `RESTIC_HOST` explicitly if the hostname can change (containers, reinstalls) |
 | `KEEP_DAILY` `KEEP_WEEKLY` `KEEP_MONTHLY` `KEEP_YEARLY` | `7` `0` `0` `0` | Retention; `0` = off for that tier, all `0` = never forget/prune |
 | `AUTO_INIT` | `yes` | Create a repo when restic reports none exists. `no` = report instead |
@@ -85,7 +86,7 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `LOCAL_RETENTION_WAITS_FOR_TARGETS` | `yes` | Skip local `forget --prune` in a run where any target failed, so a target that is down longer than the local retention window still gets every snapshot when it comes back. `no` = always prune |
 | `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
 | `CHECK_READ_DATA_SUBSET` | — | e.g. `5%`: also verify that share of the local repo's data each run |
-| `STATE_DIR` | `/var/lib/restic-backup` | A few small files that let a run notice that the previous one was killed or that a known repository vanished. Must survive reboots / container restarts (use a volume) |
+| `STATE_DIR` | `/var/lib/restic-backup` | A few small files that let a run notice that the previous one was killed, that a known repository vanished, that files are missing, or that `BACKUP_SOURCE` changed. Must survive reboots / container restarts (use a volume) |
 | `LOG_FILE` / `LOCK_FILE` | `/var/log/restic-backup.log` / `/run/restic-backup.lock` | |
 
 ### Targets
@@ -107,6 +108,19 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `TARGET_<NAME>_ENV_FILE` | s3 (required), url | Credentials file (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` for s3; whatever the backend needs for url). `export` optional. Loaded only for that target. |
 
 New target repositories are created with the local repo's chunker parameters (`--copy-chunker-params`), which keeps `restic copy` deduplication optimal.
+
+### Changing `BACKUP_SOURCE`
+
+restic keeps the snapshots of every *set of source paths* as a separate history, and retention applies to each on its own. After you add or remove a path, the new set starts a new history, and the newest `KEEP_*` snapshots of the old set are never removed: a directory you dropped to save space still takes that space on every repository, paid storage included. The run after the change warns about it, once. (Excluding something with `EXCLUDE_FILE` doesn't have this effect.)
+
+When you no longer need the old set, delete its snapshots by ID, **in the local repo first** (one that is still there is copied to the targets again), then in each target:
+
+```bash
+sudo restic -r <REPO> --password-file <FILE> snapshots --group-by paths   # find the old set's IDs
+sudo restic -r <REPO> --password-file <FILE> forget --prune <ID> <ID> ...
+```
+
+Don't select them with `--path`: it also matches every newer set that contains that path.
 
 ### Notifications
 
@@ -168,9 +182,11 @@ Distribution packages are often older than 0.17 (Ubuntu 24.04 ships 0.16, Debian
 
 ```bash
 # Official static binary (any distro):
-curl -fsSLO https://github.com/restic/restic/releases/download/v0.17.3/restic_0.17.3_linux_amd64.bz2
-bunzip2 restic_0.17.3_linux_amd64.bz2
-sudo install -m 755 restic_0.17.3_linux_amd64 /usr/local/bin/restic
+V=0.20.0
+curl -fsSLO "https://github.com/restic/restic/releases/download/v$V/{restic_${V}_linux_amd64.bz2,SHA256SUMS}"
+sha256sum -c --ignore-missing SHA256SUMS \
+  && bunzip2 "restic_${V}_linux_amd64.bz2" \
+  && sudo install -m 755 "restic_${V}_linux_amd64" /usr/local/bin/restic
 # Afterwards, upgrade in place with:
 sudo restic self-update
 ```
@@ -206,6 +222,8 @@ Troubleshooting
 * **"snapshots only for host(s) X, none for RESTIC_HOST=Y"** — the hostname changed. Set `RESTIC_HOST=X` in the config to continue the old history. Expected once if several machines deliberately share one local repo.
 * **"exists and is not empty, but restic finds no repository config in it"** — look inside: a half-finished `init` (delete the directory), or the wrong `REPO` path.
 * **"there was a repository at ... on an earlier run and now there is none"** — check that the right disk or bucket is there. If you removed the repository on purpose, delete its line from `/var/lib/restic-backup/known-repos`.
+* **"BACKUP_SOURCE changed"** — see [Changing `BACKUP_SOURCE`](#changing-backup_source). Said once; nothing is wrong with the backup.
+* **"sets RESTIC_... without 'export'"** — write `export RESTIC_...=...`, or fix the name if you meant `RESTIC_TAG`, `RESTIC_HOST` or `RESTIC_BIN`.
 * **"... is not a setting (misspelled?)"** — fix the name. If it is a helper variable of your own, give it a name without a reserved prefix (`KEEP_`, `LOCAL_`, `TARGET_`, ...).
 * **"the previous run (started ...) was killed before it could report"** — look for an out-of-memory kill, power loss or container restart at that time (`journalctl -k`). If that was the systemd timeout, raise `TimeoutStartSec`.
 * **"local retention: SKIPPED (a target failed)"** — by design (`LOCAL_RETENTION_WAITS_FOR_TARGETS`); the local repo grows until the target is fixed.
@@ -244,7 +262,7 @@ No config changes are required. `SHRINK_GUARD_PERCENT` (on by default) and `REST
 Tests
 -----
 
-`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (77 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
+`sudo tests/run-tests.sh` runs the real script against real restic in temporary directories and tmpfs mounts (about 80 scenarios: unmounted and wrong-type mounts, wrong passwords, missing repos, credential isolation between targets, exit-3 warnings, retention overrides, signals, locks, `--validate`, empty sources, clock skew, hostname changes, stale locks, CRLF configs, hung notifiers, broken configs, shrinking snapshots, restore read-back, ...). CI runs shellcheck, the tests on the oldest supported and a current restic, on Ubuntu 24.04 and on 26.04 (Rust coreutils), and `install.sh` under systemd.
 
 License
 -------

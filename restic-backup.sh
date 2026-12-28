@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.3"
+readonly SCRIPT_VERSION="2.3.4"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -837,6 +837,7 @@ state_path() {
 #   <key>.running     left behind: that run was killed without reporting
 #   <key>.unreported  reports that no notifier took, one per line
 #   <key>.files       file count of the last normal snapshot (shrink_check)
+#   <key>.sources     BACKUP_SOURCE of the last backup, one per line (sources_check)
 # <key> identifies the config file, so several configs can share STATE_DIR.
 state_init() {
     local found
@@ -1286,11 +1287,22 @@ validate_target_config() {
 # (KEEP_DALY=30, TARGET_NAS_MOUNTPONT=...) means its default applies: history
 # is pruned to 7 days, the mount guard is off. Backups go on, but retention
 # waits if a KEEP_* name is involved.
+# The same goes for a variable meant for restic itself (RESTIC_COMPRESSION=max)
+# without `export`: restic never sees it.
 check_setting_names() {
-    local var name key known type_var
+    local var name key known type_var flags
     for var in "${CONFIG_VARS[@]}"; do
         known="yes"
         case "${var}" in
+            RESTIC_TAG|RESTIC_HOST|RESTIC_BIN) ;;
+            RESTIC_*)
+                # Unset by now: one that would conflict with this script's flags.
+                read -r _ flags _ < <(declare -p "${var}" 2>/dev/null) || flags="x"
+                if [[ "${flags}" != *x* ]]; then
+                    preflight_warn "${CONFIG_FILE} sets ${var} without 'export' -- restic does not see it" \
+                        "(write: export ${var}=...). If it is meant for this script, it is misspelled"
+                fi
+                ;;
             TARGET_*)
                 for name in "${TARGETS[@]}"; do
                     [[ "${var}" == "TARGET_${name^^}_"* ]] && known="no"
@@ -1686,6 +1698,24 @@ shrink_held() {
     (( SHRINK_GUARD_PERCENT > 0 )) && [[ -n "${STATE_BASELINE}" && -n "$(sed -n 3p "${STATE_BASELINE}" 2>/dev/null)" ]]
 }
 
+# sources_check -- compare BACKUP_SOURCE with that of the last backup and
+# remember it. Prints the old one and returns 1 if it changed. restic keeps the
+# snapshots of every set of paths as a separate history and `forget` never
+# removes the newest ones of any, so those of the old set, and their data, stay
+# on every repository until somebody removes them by hand.
+sources_check() {
+    local file now old
+    [[ -n "${STATE_RUNNING}" ]] || return 0    # no STATE_DIR; already warned about
+    file="$(state_path sources)"
+    now="$(for old in "${SOURCES[@]}"; do norm_path "${old}"; done | LC_ALL=C sort -u)"
+    old="$(cat -- "${file}" 2>/dev/null)" || old=""
+    [[ "${now}" != "${old}" ]] || return 0
+    ( umask 077; printf '%s\n' "${now}" > "${file}.new" && mv -f -- "${file}.new" "${file}" ) 2>/dev/null || true
+    [[ -n "${old}" ]] || return 0
+    printf '%s' "${old//$'\n'/, }"
+    return 1
+}
+
 module_local_backup() (
     set +e
     local src name path pattern
@@ -1724,7 +1754,7 @@ module_local_backup() (
 
     # Exit 3 = snapshot written but some source files could not be read:
     # a WARNING (retention still runs), not a failed backup.
-    local backup_rc module_rc shrink_msg shrink_rc
+    local backup_rc module_rc shrink_msg shrink_rc old_sources
     # Next to RUN_LOG, so on_exit removes it if this module is killed.
     if [[ -n "${RUN_LOG}" ]]; then
         RUN_CAPTURE="${RUN_LOG}.backup"
@@ -1761,6 +1791,12 @@ module_local_backup() (
         log "[local] WARNING: ${shrink_msg}. Retention is SKIPPED on every repository this run, and until the" \
             "files are back. If they were removed on purpose, run: $0 --accept-shrink ${CONFIG_FILE}"
         module_rc="${RC_SHRUNK}"
+    fi
+    if ! old_sources="$(sources_check)"; then
+        log "[local] WARNING: BACKUP_SOURCE changed (it was: ${old_sources}). The newest snapshots of the old set are" \
+            "never removed by retention, so their data stays on every repository until you delete them -- see" \
+            "\"Changing BACKUP_SOURCE\" in README.md. You are told this once."
+        (( module_rc != RC_OK )) || module_rc="${RC_WARN}"
     fi
     rm -f "${RUN_CAPTURE}"
     return "${module_rc}"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.4
+
+No breaking changes. Two new warnings may show up; both mean something was silently not as configured.
+
+### Fixed
+- **Data of a removed source stayed on every repository for good, and nothing said so.** restic applies retention to each set of source paths separately, so after `BACKUP_SOURCE` changes, the newest `KEEP_*` snapshots of the old set are never removed. The first run after a change now warns, once, and the README says how to delete them. Nothing is deleted for you.
+- **`RESTIC_COMPRESSION=max` (or any other variable for restic) in the config had no effect without `export`.** Now a warning. It also catches misspellings such as `RESTIC_HOSTNAME`.
+
+### Documentation
+- `RESTIC_BIN` was not in `.env.example`.
+- The restic install example verifies the download's checksum and uses a current version.
+
 ## 2.3.3
 
 No breaking changes.
