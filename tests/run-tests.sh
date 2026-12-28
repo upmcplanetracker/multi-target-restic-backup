@@ -75,6 +75,7 @@ echo "\${sub} AWS=\${AWS_ACCESS_KEY_ID:-<unset>}" >> "${T}/restic-calls.log"
 if [[ "\${sub}" == backup && -e "${T}/force_exit3" ]]; then "${REAL_RESTIC}" "\$@"; exit 3; fi
 if [[ "\${sub}" == backup && -e "${T}/no_space" ]]; then echo "Fatal: no space left on device" >&2; exit 1; fi
 if [[ "\${sub}" == copy && -e "${T}/slow_copy" ]]; then exec sleep 60; fi
+if [[ "\${sub}" == check && -e "${T}/noisy_check" ]]; then seq 100; fi
 if [[ "\${sub}" == check && -e "${T}/slow_check" ]]; then sleep 30 & echo \$! > "${T}/sleep.pid"; wait; fi
 exec "${REAL_RESTIC}" "\$@"
 EOF
@@ -662,6 +663,47 @@ test_unwritable_log_report_complete() {
     assert_rc 0
     grep -qF "[local] Backup complete." "${T}/notify.body" || fail_check "report lacks this run's log lines"
     grep -qF "is not writable" "${T}/stdout" || fail_check "no unwritable-log warning"
+}
+
+# report_top FILE -- the "Warnings and errors" section of the last report in FILE.
+report_top() {
+    awk '/^SUBJECT: /{top = ""} /^Warnings and errors:$/{on = 1; top = ""; next} /^$/{on = 0} on{top = top $0 "\n"}
+        END{printf "%s", top}' "$1"
+}
+
+test_report_lists_warnings_at_the_top() {
+    # The warning comes first, then more output than the log tail holds.
+    new_env "${FUNCNAME[0]}"
+    touch "${T}/noisy_check"
+    cp "${T}/etc/backup.env" "${T}/good.env"
+    cfg 'KEEP_WEEKLEY=5'
+    run_backup
+    assert_rc 0
+    assert_mail "WARNING"
+    local f
+    for f in mail.out notify.body; do
+        grep -qF "WARNING: ${T}/etc/backup.env sets KEEP_WEEKLEY" < <(report_top "${T}/${f}") \
+            || fail_check "${f} does not list the warning at the top"
+    done
+    # The next run is fine: the old warning is still in LOG_FILE, but not reported.
+    cat "${T}/good.env" > "${T}/etc/backup.env"
+    run_backup
+    assert_notify success
+    assert_eq "$(report_top "${T}/notify.body")" "  (none)" "warnings listed after a good run"
+    assert_log "sets KEEP_WEEKLEY"
+}
+
+test_interrupted_report_lists_warnings_at_the_top() {
+    new_env "${FUNCNAME[0]}"
+    touch "${T}/noisy_check"
+    cfg 'KEEP_WEEKLEY=5'
+    start_until_check
+    kill -TERM "${BG_PID}"
+    wait "${BG_PID}" 2>/dev/null
+    assert_mail "FAILED -- interrupted (SIGTERM)"
+    local top
+    top="$(report_top "${T}/mail.out")"
+    [[ "${top}" == *"sets KEEP_WEEKLEY"*"ERROR: received SIGTERM"* ]] || fail_check "listed at the top: '${top}'"
 }
 
 test_healthcheck_query_string() {

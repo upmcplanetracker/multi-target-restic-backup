@@ -142,7 +142,7 @@ How a run works
 4. **Each target, in order:** check that its mount is there and responds (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` (only the snapshots this target's retention would keep) → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
 5. **Local retention** (`forget --prune`) — after the targets, and skipped if the local backup or (with `LOCAL_RETENTION_WAITS_FOR_TARGETS=yes`) any target failed.
 6. **`restic check`** of the local repo.
-7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures.
+7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures. All warnings and errors of the run are at the top, the last log lines at the end.
 
 Exit status: `0` success or warnings only, `1` failure, `128+N` if stopped by signal N (`143` for SIGTERM from systemd). `--validate` exits `1` if it found problems; bad command-line options exit `2`.
 

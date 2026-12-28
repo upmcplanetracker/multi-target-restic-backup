@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.5
+
+No breaking changes. Reports have a new section at the top; adjust `NOTIFY_CMD` if it picks lines by position.
+
+### Fixed
+- **A report could say "preflight: WARNING" without saying why.** It ends with the last 60 log lines (40 for an interrupted run), and preflight warnings are logged first, so restic's output pushed them out. Reports now start with all warnings and errors of the run.
+
 ## 2.3.4
 
 No breaking changes. Two new warnings may show up; both mean something was silently not as configured.

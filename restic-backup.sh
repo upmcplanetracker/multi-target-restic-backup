@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.4"
+readonly SCRIPT_VERSION="2.3.5"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -430,6 +430,18 @@ log_tail() {
     tail -n "$1" "${LOG_FILE}" 2>/dev/null || echo '(log unavailable)'
 }
 
+# log_problems -- the WARNING and ERROR lines of THIS run, for the top of a
+# report. log_tail misses the early ones (preflight) as soon as restic prints a
+# lot. No fallback to LOG_FILE: it holds older runs' warnings too.
+# grep -a: without it, a message naming a file with odd characters is dropped.
+log_problems() {
+    if [[ ! -r "${RUN_LOG}" ]]; then
+        printf '  (not available, see %s)\n' "${LOG_FILE}"
+        return 0
+    fi
+    grep -aE '^\[[^]]+\] (\[[^]]+\] )?(WARNING|ERROR): ' "${RUN_LOG}" | sed 's/^/  /' || echo '  (none)'
+}
+
 # notifier_run CMD... -- run a notifier (mail, NOTIFY_CMD) bounded by
 # NOTIFY_TIMEOUT and with the run lock (fd 200) closed. Without the
 # timeout a hung MTA/webhook keeps the run alive until systemd kills it and
@@ -593,6 +605,9 @@ on_unexpected_error() {
     body="$(cat <<EOF
 restic-backup.sh on ${HOST_NAME} hit an unexpected error outside the per-target modules.
 
+Warnings and errors:
+$(log_problems)
+
 Line: ${line}
 Command: ${cmd}
 Time: $(now_ts)
@@ -663,6 +678,9 @@ on_exit() {
         notify failure "FAILED -- exited unexpectedly" \
             "restic-backup.sh on ${HOST_NAME} exited unexpectedly (status ${status}). Time: $(now_ts)
 
+Warnings and errors:
+$(log_problems)
+
 --- last 40 log lines ---
 $(log_tail 40)"
         (( status == 0 )) && status=1
@@ -688,6 +706,9 @@ on_signal() {
     done_text="$(printf '  %s\n' "${MODULE_SUMMARY[@]:-(no step had finished yet)}")"
     body="$(cat <<EOF
 restic-backup.sh on ${HOST_NAME} was interrupted by SIG${sig} before it finished.
+
+Warnings and errors:
+$(log_problems)
 
 Steps finished before the interruption:
 ${done_text}
@@ -2227,6 +2248,9 @@ log "===== restic backup ${outcome} ====="
 
 report_body="$(cat <<EOF
 restic-backup.sh on ${HOST_NAME} ${outcome}.
+
+Warnings and errors:
+$(log_problems)
 
 Failed steps:
 $(printf '  - %s\n' "${FAILURES[@]:-(none)}")
