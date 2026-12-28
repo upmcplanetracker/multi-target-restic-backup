@@ -805,7 +805,7 @@ test_exit_in_env_file_is_an_error() {
 
 test_misspelled_setting_warns_and_holds_retention() {
     new_env "${FUNCNAME[0]}"
-    cfg 'KEEP_DAILY=1' 'KEEP_WEEKLEY=5' 'MY_OWN_VAR=x' 'RESTIC_COMPRESSION=auto'
+    cfg 'KEEP_DAILY=1' 'KEEP_WEEKLEY=5' 'MY_OWN_VAR=x' 'export RESTIC_COMPRESSION=auto'
     run_backup; run_backup
     assert_rc 0
     assert_log "sets KEEP_WEEKLEY, which is not a setting"
@@ -1243,6 +1243,42 @@ test_conflicting_restic_env_ignored() {
     run_backup
     unset RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY_FILE
     assert_rc 0
+}
+
+test_changed_sources_warn_once() {
+    new_env "${FUNCNAME[0]}"
+    mkdir -p "${T}/src2"; echo x > "${T}/src2/x"
+    cfg "BACKUP_SOURCE=(${T}/src ${T}/src2)" "SHRINK_GUARD_PERCENT=0"
+    run_backup
+    assert_rc 0
+    # The same paths, written differently: still the same history for restic.
+    cfg "BACKUP_SOURCE=(${T}/src2/ ${T}/src)"
+    run_backup
+    assert_no_log "BACKUP_SOURCE changed"
+    cfg "BACKUP_SOURCE=${T}/src"
+    run_backup
+    assert_rc 0
+    assert_log "BACKUP_SOURCE changed (it was: ${T}/src, ${T}/src2)"
+    assert_eq "$(tail -n 1 "${T}/notify.log" | cut -d'|' -f1)" warning "status of the run after the change"
+    run_backup
+    assert_eq "$(tail -n 1 "${T}/notify.log" | cut -d'|' -f1)" success "status of the run after that"
+    assert_eq "$(grep -c "BACKUP_SOURCE changed" "${T}/log/backup.log")" 1 "times it was mentioned"
+    # What the warning is about, and the README's way out of it.
+    local id
+    id="$(local_restic snapshots --json --path "${T}/src2" 2>/dev/null | grep -o '"short_id":"[0-9a-f]*"' | tail -n 1 | cut -d'"' -f4)"
+    [[ -n "${id}" ]] || fail_check "the old set's snapshot should still be there"
+}
+
+test_restic_variable_without_export_warns() {
+    new_env "${FUNCNAME[0]}"
+    cfg "RESTIC_COMPRESSION=max" "RESTIC_HOSTNAME=other" "export RESTIC_PACK_SIZE=32" "RESTIC_PASSWORD=ignored"
+    run_backup
+    assert_rc 0
+    assert_log "sets RESTIC_COMPRESSION without 'export'"
+    assert_log "sets RESTIC_HOSTNAME without 'export'"
+    assert_notify warning
+    local v
+    for v in RESTIC_PACK_SIZE RESTIC_HOST RESTIC_BIN RESTIC_PASSWORD; do assert_no_log "sets ${v} "; done
 }
 
 # ---- Runner ---------------------------------------------------------------------------
