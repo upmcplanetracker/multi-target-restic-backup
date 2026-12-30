@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.6
+
+No breaking changes, and the script works as before. Trivy now scans the repository on every change and once a week.
+
 ## 2.3.5
 
 No breaking changes. Reports have a new section at the top; adjust `NOTIFY_CMD` if it picks lines by position.
