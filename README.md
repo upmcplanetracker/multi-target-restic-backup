@@ -86,6 +86,8 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `LOCAL_RETENTION_WAITS_FOR_TARGETS` | `yes` | Skip local `forget --prune` in a run where any target failed, so a target that is down longer than the local retention window still gets every snapshot when it comes back. `no` = always prune |
 | `RETRY_LOCK` | `10m` | How long to wait for another process's repository lock |
 | `CHECK_READ_DATA_SUBSET` | — | e.g. `5%`: also verify that share of the local repo's data each run |
+| `VERIFY_EVERY_DAYS` | `0` (off) | e.g. `7`: read part of the data back from every repository, each one this often and one per run. See [Verifying the data](#verifying-the-data) |
+| `VERIFY_PARTS` / `VERIFY_TIMEOUT` | `52` / `14400` | Each verification reads 1/52 of the data, the next part every time, and stops after 4 hours (a warning) |
 | `STATE_DIR` | `/var/lib/restic-backup` | A few small files that let a run notice that the previous one was killed, that a known repository vanished, that files are missing, or that `BACKUP_SOURCE` changed. Must survive reboots / container restarts (use a volume) |
 | `LOG_FILE` / `LOCK_FILE` | `/var/log/restic-backup.log` / `/run/restic-backup.lock` | |
 
@@ -102,12 +104,19 @@ The file is sourced by bash as root, so it is real shell: arrays and `$(hostname
 | `TARGET_<NAME>_CHECK` | all | `yes` = `restic check` this target after copying |
 | `TARGET_<NAME>_TIMEOUT` | all | Seconds before a restic command for this target is stopped (default `0` = never), so a server that dies in mid-copy can't keep the targets after it from running. Allow for the largest copy; a stopped one is continued next run |
 | `TARGET_<NAME>_RESTORE_TEST` | all | `no` = skip the `RESTORE_TEST_FILE` read-back for this target (default `yes`) |
+| `TARGET_<NAME>_VERIFY` | all | `no` = leave this target out of `VERIFY_EVERY_DAYS` (default `yes`) |
 | `TARGET_<NAME>_MOUNTPOINT` | path | Refuse unless really mounted; `REPO` must be inside it |
 | `TARGET_<NAME>_MOUNT_FSTYPE` | path | Also require this type, e.g. `nfs,nfs4` or `cifs` |
 | `TARGET_<NAME>_AUTOMOUNT_RECOVER` | path | `yes` = bring a dead systemd automount back (see below) |
 | `TARGET_<NAME>_ENV_FILE` | s3 (required), url | Credentials file (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` for s3; whatever the backend needs for url). `export` optional. Loaded only for that target. |
 
 New target repositories are created with the local repo's chunker parameters (`--copy-chunker-params`), which keeps `restic copy` deduplication optimal.
+
+### Verifying the data
+
+`restic check` looks at the structure of a repository, not at the data in it, so a disk that slowly corrupts files goes unnoticed until you restore. With `VERIFY_EVERY_DAYS=7` every repository is due once a week: the local one and each target, one per run, after everything else is done. It gets a `restic check` that also reads 1/52 of its data, so all of it has been read after a year. Bad data is a failure and is reported like any other.
+
+This downloads from cloud targets. 1/52 of 1 TB is about 20 GB a week, so check what your provider charges for that. `TARGET_<NAME>_VERIFY=no` leaves a target out.
 
 ### Changing `BACKUP_SOURCE`
 
@@ -141,10 +150,10 @@ How a run works
 3. **Local backup.** Refused if a source is an empty directory (almost always an unmounted disk or share). If the new snapshot has far fewer files than the last normal one (`SHRINK_GUARD_PERCENT`), retention is skipped on every repo until they are back. If the backup fails because the disk is full, local retention still runs, to free space for the next run.
 4. **Each target, in order:** check that its mount is there and responds (and recover it if configured) or load its credentials → open the repo (initialize only if restic says none exists) → `restic copy` (only the snapshots this target's retention would keep) → retention → optional restore test (`RESTORE_TEST_FILE`) → optional check. A failure skips the rest of *that* target only.
 5. **Local retention** (`forget --prune`) — after the targets, and skipped if the local backup or (with `LOCAL_RETENTION_WAITS_FOR_TARGETS=yes`) any target failed.
-6. **`restic check`** of the local repo.
+6. **`restic check`** of the local repo, then the [verification](#verifying-the-data) of one repository, if one is due.
 7. **One report.** Failure if any step failed; warning if a step warned (e.g. the backup finished but some files couldn't be read — restic exit 3; retention still runs); otherwise success. Skipped steps are listed but don't count as failures. All warnings and errors of the run are at the top, the last log lines at the end.
 
-Exit status: `0` success or warnings only, `1` failure, `128+N` if stopped by signal N (`143` for SIGTERM from systemd). `--validate` exits `1` if it found problems; bad command-line options exit `2`.
+Exit status: `0` success or warnings only, `1` failure, `128+N` if stopped by signal N (`143` for SIGTERM from systemd). `--validate` exits `1` if it found problems, `--status` if the last run failed or a repository can't be read; bad command-line options exit `2`.
 
 ### Interrupted runs, retries and repository creation
 
@@ -167,6 +176,22 @@ Don't use `ConditionPathIsMountPoint=` for the backup disk: if the condition fai
 **cron**: `0 3 * * * /usr/local/sbin/restic-backup.sh >/dev/null 2>&1`
 
 Logs go to `LOG_FILE`; rotate them with logrotate ([`examples/logrotate.conf`](examples/logrotate.conf), installed by `install.sh`).
+
+Is it working?
+--------------
+
+`sudo restic-backup.sh --status` shows how the last run went and asks every repository for its snapshots. It changes nothing.
+
+```
+Last run: 2026-12-30 03:00 (9 hours ago, took 24 minutes): FAILED (1 of 7 steps)
+  target offsite: FAILED
+  local retention: SKIPPED (a target failed)
+
+Repository       Newest snapshot   Age          Snapshots  Data verified
+local            2026-12-30 03:00  9 hours      14         2 days ago
+nas              2026-12-30 03:00  9 hours      14         5 days ago
+offsite          2026-12-28 03:00  2 days       21         6 days ago
+```
 
 Restoring & disaster recovery
 -----------------------------

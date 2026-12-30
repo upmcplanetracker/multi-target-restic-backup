@@ -190,6 +190,7 @@ fail_check() {
 }
 assert_rc()        { [[ "${RC}" -eq "$1" ]] || fail_check "exit code ${RC}, expected $1"; }
 assert_log()       { grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || grep -qF -- "$1" "${T}/stdout" || fail_check "log lacks: $1"; }
+assert_stdout()    { grep -q -- "$1" "${T}/stdout" || fail_check "output lacks: $1"; }
 assert_no_log()    { ! grep -qF -- "$1" "${T}/log/backup.log" 2>/dev/null || fail_check "log unexpectedly has: $1"; }
 assert_mail()      { grep -qF -- "$1" < <(grep '^SUBJECT: ' "${T}/mail.out" 2>/dev/null) || fail_check "no mail with subject containing: $1"; }
 assert_no_mail()   { [[ ! -s "${T}/mail.out" ]] || fail_check "unexpected mail: $(grep SUBJECT "${T}/mail.out" | head -1)"; }
@@ -1321,6 +1322,145 @@ test_restic_variable_without_export_warns() {
     assert_notify warning
     local v
     for v in RESTIC_PACK_SIZE RESTIC_HOST RESTIC_BIN RESTIC_PASSWORD; do assert_no_log "sets ${v} "; done
+}
+
+# verify_age LABEL DAYS [PART] -- pretend LABEL was last verified DAYS ago.
+verify_age() {
+    local file t
+    file="$(echo "${T}"/state/*.verify)"
+    t=$(( $(date +%s) - $2 * 86400 ))
+    awk -v l="$1" -v t="${t}" -v part="${3:-}" '$1 == l {$2 = t; $3 = t; if (part) $4 = part} {print}' "${file}" > "${file}.t"
+    mv "${file}.t" "${file}"
+}
+
+test_verify_takes_turns() {
+    new_env "${FUNCNAME[0]}"
+    add_target nas
+    add_target skipped "TARGET_SKIPPED_VERIFY=no" "ENABLED_TARGETS='nas skipped'"
+    run_backup
+    assert_no_log "[verify]"
+    cfg "VERIFY_EVERY_DAYS=7"
+    run_backup
+    assert_log "reading part 1 of 52"
+    assert_log "verify local: OK"
+    assert_no_log "verify nas"
+    run_backup
+    assert_log "verify nas: OK"
+    run_backup
+    assert_eq "$(grep -c "reading part" "${T}/log/backup.log")" 2 "verifications while none is due"
+    verify_age local 8
+    verify_age target:nas 9 52
+    run_backup
+    assert_log "Checking ${T}/targets/nas and reading part 1 of 52"
+    run_backup
+    assert_log "Checking ${T}/local-repo and reading part 2 of 52"
+    assert_no_log "targets/skipped and reading"
+    assert_notify success
+}
+
+test_verify_finds_rot_and_moves_on() {
+    new_env "${FUNCNAME[0]}"
+    head -c 3000000 /dev/urandom > "${T}/src/big"
+    add_target nas
+    cfg "VERIFY_EVERY_DAYS=7" "VERIFY_PARTS=1"
+    run_backup
+    local pack
+    pack="$(find "${T}/targets/nas/data" -type f -size +1M | head -n 1)"
+    chmod u+w "${pack}"
+    printf 'rotten' | dd of="${pack}" bs=1 seek=500000 conv=notrunc status=none
+    run_backup
+    assert_rc 1
+    assert_log "[verify] ERROR: ${T}/targets/nas FAILED the check"
+    assert_log "target nas: OK"
+    assert_log "verify nas: FAILED"
+    # The broken one stays due, but the other one gets its turn first.
+    verify_age local 8
+    run_backup
+    assert_rc 0
+    assert_eq "$(grep "reading part" "${T}/log/backup.log" | tail -n 1 | grep -c local-repo)" 1 "local verified next"
+}
+
+test_verify_time_limit_is_a_warning() {
+    new_env "${FUNCNAME[0]}"
+    cat > "${T}/bin/restic" <<EOF
+#!/usr/bin/env bash
+case "\$*" in *read-data-subset*) exec sleep 30 ;; esac
+exec "${REAL_RESTIC}" "\$@"
+EOF
+    cfg "VERIFY_EVERY_DAYS=7" "VERIFY_TIMEOUT=1"
+    run_backup
+    assert_rc 0
+    assert_log "was not verified within 1s"
+    assert_notify warning
+}
+
+test_verify_settings_checked() {
+    new_env "${FUNCNAME[0]}"
+    cfg "VERIFY_EVERY_DAYS=7" "VERIFY_PARTS=300"
+    run_backup
+    assert_rc 1
+    assert_log "VERIFY_PARTS must be 1-256, got 300"
+}
+
+test_status() {
+    new_env "${FUNCNAME[0]}"
+    add_target nas
+    add_target nfs "TARGET_NFS_MOUNTPOINT=${T}/targets" "ENABLED_TARGETS='nas nfs'"
+    cfg "VERIFY_EVERY_DAYS=7"
+    run_backup --status
+    assert_rc 1
+    assert_stdout "Last run: none recorded"
+    [[ ! -e "${T}/state" && ! -e "${T}/local-repo" ]] || fail_check "--status created something"
+    run_backup
+    assert_rc 1
+    local log_before
+    log_before="$(md5sum "${T}/log/backup.log" "${T}"/state/* "${T}/notify.log" "${T}/mail.out")"
+    run_backup --status
+    assert_rc 1
+    assert_stdout "Last run: .* ago, took .*: FAILED (1 of"
+    assert_stdout "  target nfs: FAILED"
+    assert_stdout "^local  *$(date +%Y-%m-)[0-9: ]*  *[0-9]* seconds\?  *1  *[0-9]* seconds\? ago"
+    assert_stdout "^nas  .* 1  *never"
+    assert_stdout "^nfs  *NOT REACHABLE"
+    assert_stdout "ERROR: refusing to touch"
+    if grep -q "is mounted\|target nas: OK" "${T}/stdout"; then fail_check "--status shows more than it should"; fi
+    assert_eq "$(md5sum "${T}/log/backup.log" "${T}"/state/* "${T}/notify.log" "${T}/mail.out")" "${log_before}" "files after --status"
+}
+
+test_status_all_good() {
+    new_env "${FUNCNAME[0]}"
+    add_target nas
+    run_backup
+    run_backup
+    run_backup --status
+    assert_rc 0
+    assert_stdout "Last run: .*: OK ("
+    assert_stdout "^nas  .* 2  *never"
+    # A source that went away doesn't hide the state of the backups.
+    rm -r "${T}/src"
+    run_backup --status
+    assert_rc 0
+    # Wrong password: said so, and the other rows still come.
+    echo wrong > "${T}/etc/target.pass"
+    run_backup --status
+    assert_rc 1
+    assert_stdout "^nas  *NOT READABLE"
+    assert_stdout "ERROR: could not list the snapshots: .*wrong password"
+}
+
+test_status_while_running_and_after_kill() {
+    new_env "${FUNCNAME[0]}"
+    run_backup
+    date > "$(echo "${T}"/state/*.last | sed 's/last$/running/')"
+    ( exec 200> "${T}/run/lock"; flock 200; sleep 15 ) &
+    sleep 0.5
+    run_backup --status
+    assert_rc 0
+    assert_stdout "A backup is running now, since"
+    wait
+    run_backup --status
+    assert_rc 1
+    assert_stdout "was killed before it could report"
 }
 
 # ---- Runner ---------------------------------------------------------------------------
