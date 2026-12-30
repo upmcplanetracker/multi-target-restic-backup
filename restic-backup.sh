@@ -7,7 +7,8 @@
 # S3-compatible storage, or any other restic backend) and applies retention
 # there, then applies retention to the local repository (after the targets,
 # so nothing is pruned before a reachable target has it). Finally checks
-# the local repository.
+# the local repository and, if VERIFY_EVERY_DAYS is set, reads back part of
+# the data of one repository.
 #
 # Design rules:
 #   - Every step (local backup, each target, local retention, the check) is an independent
@@ -34,6 +35,8 @@
 #   restic-backup.sh [CONFIG]              run a backup
 #   restic-backup.sh --validate [CONFIG]   check config, secrets, mounts and
 #                                          repo access without backing up
+#   restic-backup.sh --status [CONFIG]     last run, age of the newest snapshot
+#                                          in each repository
 #   restic-backup.sh --accept-shrink [CONFIG]   end a shrink-guard hold
 #   restic-backup.sh --help | --version
 #
@@ -45,7 +48,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.6"
+readonly SCRIPT_VERSION="2.4.0"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
@@ -70,7 +73,7 @@ readonly HOST_NAME
 # ---- Command line -------------------------------------------------------------
 usage() {
     cat <<'EOF'
-Usage: restic-backup.sh [--validate | --accept-shrink] [CONFIG]
+Usage: restic-backup.sh [--validate | --status | --accept-shrink] [CONFIG]
 
   CONFIG        Config file (default: $RESTIC_BACKUP_CONFIG, then
                 /etc/restic-backup.env)
@@ -78,6 +81,11 @@ Usage: restic-backup.sh [--validate | --accept-shrink] [CONFIG]
                 then exit. Backs nothing up, initializes nothing, sends no
                 notifications (with AUTOMOUNT_RECOVER=yes it may start a
                 target's automount). Exit 0 = all good, 1 = problems found.
+  --status      Show how the last run went and, for each repository, its newest
+                snapshot and when its data was last verified. Changes nothing
+                (with AUTOMOUNT_RECOVER=yes it may start a target's
+                automount). Exit 1 = the last run failed, or a repository
+                can't be read or has no snapshot.
   --accept-shrink
                 The files the shrink guard reported missing were removed on
                 purpose: the next run takes the current state as normal and
@@ -92,6 +100,7 @@ CONFIG_ARG=""
 while (( $# > 0 )); do
     case "$1" in
         --validate) MODE="validate" ;;
+        --status) MODE="status" ;;
         --accept-shrink) MODE="accept-shrink" ;;
         --help|-h) usage; exit 0 ;;
         --version) echo "restic-backup.sh ${SCRIPT_VERSION}"; exit 0 ;;
@@ -256,9 +265,9 @@ LOCAL_TMP LOCAL_MOUNTPOINT EXCLUDE_FILE ONE_FILE_SYSTEM LOCK_FILE LOG_FILE STATE
 KEEP_MONTHLY KEEP_YEARLY AUTO_INIT RETRY_LOCK CHECK_READ_DATA_SUBSET ENABLED_TARGETS \
 LOCAL_RETENTION_WAITS_FOR_TARGETS SHRINK_GUARD_PERCENT RESTORE_TEST_FILE MOUNT_RECOVER_ATTEMPTS \
 MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT MAIL_TO MAIL_SUBJECT_TAG MAIL_ON_WARNING \
-MAIL_ON_SUCCESS NOTIFY_CMD NOTIFY_TIMEOUT HEALTHCHECK_URL "
+MAIL_ON_SUCCESS NOTIFY_CMD NOTIFY_TIMEOUT HEALTHCHECK_URL VERIFY_EVERY_DAYS VERIFY_PARTS VERIFY_TIMEOUT "
 readonly KNOWN_TARGET_KEYS=" TYPE REPO PASSWORD_FILE ENV_FILE MOUNTPOINT MOUNT_FSTYPE AUTOMOUNT_RECOVER CHECK \
-TIMEOUT RESTORE_TEST KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY "
+TIMEOUT RESTORE_TEST VERIFY KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY "
 # Names set by the config (or files it sources).
 declare -a CONFIG_VARS=()
 mapfile -t CONFIG_VARS < <(LC_ALL=C comm -13 <(LC_ALL=C sort <<< "${VARS_BEFORE_CONFIG}") \
@@ -286,6 +295,11 @@ readonly CHECK_READ_DATA_SUBSET="${CHECK_READ_DATA_SUBSET:-}"
 readonly LOCAL_RETENTION_WAITS_FOR_TARGETS="${LOCAL_RETENTION_WAITS_FOR_TARGETS:-yes}"
 readonly SHRINK_GUARD_PERCENT="${SHRINK_GUARD_PERCENT:-50}"
 readonly RESTORE_TEST_FILE="${RESTORE_TEST_FILE:-}"
+readonly VERIFY_EVERY_DAYS="${VERIFY_EVERY_DAYS:-0}"
+readonly VERIFY_PARTS="${VERIFY_PARTS:-52}"
+readonly VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-14400}"
+# --status: seconds a repository may take to list its snapshots.
+readonly STATUS_TIMEOUT=120
 
 readonly MOUNT_RECOVER_ATTEMPTS="${MOUNT_RECOVER_ATTEMPTS:-3}"
 readonly MOUNT_TRIGGER_TIMEOUT="${MOUNT_TRIGGER_TIMEOUT:-30}"
@@ -349,6 +363,8 @@ MODULE_PID=""
 STATE_RUNNING=""   # exists while a run is in progress
 STATE_BASELINE=""  # file count of the last normal snapshot (see shrink_check)
 STATE_UNREPORTED="" # reports of earlier runs that could not be delivered
+RUN_STARTED="$(date +%s)"
+readonly RUN_STARTED
 # This run's log lines (backup mode). The report is built from it, so it is
 # complete even when LOG_FILE can't be written (full disk, bad path).
 RUN_LOG=""
@@ -373,7 +389,8 @@ mask_secrets() {
     fi
 }
 
-# log MESSAGE -- timestamped, to stdout and (in backup mode) LOG_FILE.
+# log MESSAGE -- timestamped, to stdout and (in backup mode) LOG_FILE. With
+# --status only warnings and errors, on stderr: stdout is for the table.
 # `|| true`: a logging failure (disk full, unwritable log) must never be
 # what aborts the script before the real problem gets reported.
 log() {
@@ -381,6 +398,8 @@ log() {
     line="[$(now_ts)] $(mask_secrets "$*")"
     if [[ "${MODE}" == "validate" ]]; then
         printf '%s\n' "${line}"
+    elif [[ "${MODE}" == "status" ]]; then
+        [[ ! "$*" =~ ^(\[[^]]+\]\ )?(WARNING|ERROR): ]] || printf '%s\n' "${line#*] }" >&2
     else
         printf '%s\n' "${line}" | tee -ap "${LOG_FILE}" ${RUN_LOG:+"${RUN_LOG}"} 2>/dev/null || true
     fi
@@ -409,6 +428,9 @@ run_logged() {
     if [[ "${MODE}" == "validate" ]]; then
         "$@" 2>&1
         return
+    elif [[ "${MODE}" == "status" ]]; then
+        "$@" >&2
+        return
     fi
     "$@" 2>&1 | (
         trap '' TERM INT HUP
@@ -417,7 +439,7 @@ run_logged() {
     local rc="${PIPESTATUS[0]}"
     # CMD is `timeout -k N LIMIT ...` for commands with a time limit.
     if [[ "$1" == "timeout" ]] && (( rc == 124 || rc == 137 )); then
-        log "ERROR: stopped by the time limit of ${4}s"
+        log "WARNING: stopped by the time limit of ${4}s"
     fi
     return "${rc}"
 }
@@ -510,6 +532,22 @@ healthcheck_ping() {
     fi
 }
 
+# remember_run STATUS SUBJECT -- keep this run's result for --status, atomically:
+# start and end (epoch), STATUS and SUBJECT, then one line per finished step.
+remember_run() {
+    local file
+    is_abs_path "${STATE_DIR}" || return 0
+    file="$(state_path last)"
+    (
+        umask 077
+        mkdir -p -- "${STATE_DIR}" || exit
+        {
+            printf '%s %s %s %s\n' "${RUN_STARTED}" "$(date +%s)" "$1" "$2"
+            (( ${#MODULE_SUMMARY[@]} == 0 )) || printf '%s\n' "${MODULE_SUMMARY[@]}"
+        } > "${file}.new" && mv -f -- "${file}.new" "${file}"
+    ) 2>/dev/null || true
+}
+
 # notify STATUS SUBJECT BODY
 # STATUS is success | warning | failure. Emails according to the MAIL_ON_*
 # settings (failures always), pings HEALTHCHECK_URL, and runs NOTIFY_CMD
@@ -529,6 +567,7 @@ notify() {
     # The work is over, only this (time-limited) report is left: a stop signal
     # now must neither cut it off nor add a second, contradictory one.
     trap '' TERM INT HUP
+    remember_run "${status}" "${subject}"
 
     # A warning that passes on an undelivered failure is always emailed.
     if [[ -n "${MAIL_TO}" ]] && { [[ "${status}" == "failure" || -n "${STATE_UNREPORTED}" ]] \
@@ -575,7 +614,7 @@ fail() {
     local msg
     msg="$(mask_secrets "$1")"
     log "ERROR: ${msg}"
-    if [[ "${MODE}" == "validate" ]]; then
+    if [[ "${MODE}" != "backup" ]]; then
         exit 1
     fi
     local body
@@ -859,6 +898,8 @@ state_path() {
 #   <key>.unreported  reports that no notifier took, one per line
 #   <key>.files       file count of the last normal snapshot (shrink_check)
 #   <key>.sources     BACKUP_SOURCE of the last backup, one per line (sources_check)
+#   <key>.verify      when each repository was verified (verify_state)
+#   <key>.last        result of the last run (remember_run)
 # <key> identifies the config file, so several configs can share STATE_DIR.
 state_init() {
     local found
@@ -951,6 +992,97 @@ copy_selection() {
                 ;;
         esac
     done < <(grep -oE '"(keep|remove|reasons)":|"id":"[0-9a-f]{64}"|"matches":\[[^]]*' <<< "${json}")
+}
+
+# verify_state LABEL -- prints "ATTEMPT OK PART": epoch of the last attempt and
+# of the last success, and the last part of the data that was read. 0 = never.
+# LABEL is "local" or "target:NAME"; the file has one line for each.
+verify_state() {
+    local label="" attempt="" ok="" part=""
+    while read -r label attempt ok part; do
+        [[ "${label}" == "$1" ]] && break
+        attempt="" ok="" part=""
+    done < <(cat -- "$(state_path verify)" 2>/dev/null)
+    [[ "${attempt}" =~ ^[1-9][0-9]*$ ]] || attempt=0
+    [[ "${ok}" =~ ^[1-9][0-9]*$ ]] || ok=0
+    [[ "${part}" =~ ^[1-9][0-9]*$ ]] || part=0
+    printf '%s %s %s\n' "${attempt}" "${ok}" "${part}"
+}
+
+# verify_state_write LABEL ATTEMPT OK PART -- atomically.
+verify_state_write() {
+    local file
+    file="$(state_path verify)"
+    (
+        umask 077
+        {
+            awk -v label="$1" '$1 != label' "${file}" 2>/dev/null
+            printf '%s %s %s %s\n' "$1" "$2" "$3" "$4"
+        } > "${file}.new" && mv -f -- "${file}.new" "${file}"
+    ) 2>/dev/null
+}
+
+# verify_pick LABEL... -- prints the repository to verify in this run: of those
+# that are due, the one whose last attempt (not success: a broken one must not
+# keep the others from their turn) is longest ago. Nothing if none is due.
+verify_pick() {
+    local label attempt ok now best="" best_attempt=0
+    (( VERIFY_EVERY_DAYS > 0 )) || return 0
+    now="$(date +%s)"
+    for label in "$@"; do
+        read -r attempt ok _ < <(verify_state "${label}")
+        # Half a day early: the timer does not start at the same second.
+        # A time in the future (the clock was wrong) counts as due.
+        (( ok > now || now - ok >= VERIFY_EVERY_DAYS * 86400 - 43200 )) || continue
+        if [[ -z "${best}" ]] || (( attempt < best_attempt )); then
+            best="${label}"
+            best_attempt="${attempt}"
+        fi
+    done
+    printf '%s' "${best}"
+}
+
+# verify_repo LABEL REPO PASSWORD_FILE -- `restic check` REPO including the next
+# 1/VERIFY_PARTS of its data. Returns RC_OK, RC_WARN (not finished) or RC_FAIL.
+verify_repo() {
+    local label="$1"
+    local repo="$2"
+    local password_file="$3"
+    local ok part now rc=0
+
+    read -r _ ok part < <(verify_state "${label}")
+    part=$(( part % VERIFY_PARTS + 1 ))
+    now="$(date +%s)"
+    # Before it starts: if this run is killed, the next one takes another
+    # repository instead of being killed in the same place.
+    if ! verify_state_write "${label}" "${now}" "${ok}" "$(( part - 1 ))"; then
+        log "[verify] WARNING: STATE_DIR ${STATE_DIR} is not writable -- can't keep track, so nothing is verified"
+        return "${RC_WARN}"
+    fi
+    log "[verify] Checking ${repo} and reading part ${part} of ${VERIFY_PARTS} of its data ..."
+    run_logged timeout -k "${TIMEOUT_KILL_AFTER}" "${VERIFY_TIMEOUT}" "${RESTIC_BIN}" -r "${repo}" \
+        --password-file "${password_file}" "${RETRY_LOCK_ARGS[@]}" \
+        check --read-data-subset "${part}/${VERIFY_PARTS}" || rc=$?
+    case "${rc}" in
+        0)
+            verify_state_write "${label}" "${now}" "$(date +%s)" "${part}" || true
+            log "[verify] ${repo} is OK"
+            return "${RC_OK}"
+            ;;
+        124|137)
+            log "[verify] WARNING: ${repo} was not verified within ${VERIFY_TIMEOUT}s -- raise VERIFY_TIMEOUT or VERIFY_PARTS"
+            return "${RC_WARN}"
+            ;;
+        11)
+            log "[verify] WARNING: ${repo} is locked by another process -- not verified this time"
+            return "${RC_WARN}"
+            ;;
+        *)
+            log "[verify] ERROR: ${repo} FAILED the check (restic exit ${rc}). Don't rely on it until this is" \
+                "resolved: https://restic.readthedocs.io/en/stable/077_troubleshooting.html"
+            return "${RC_FAIL}"
+            ;;
+    esac
 }
 
 # retention_args DAILY WEEKLY MONTHLY YEARLY -- prints the --keep-* flags
@@ -1294,7 +1426,7 @@ validate_target_config() {
             ok=1
         fi
     done
-    for key in AUTOMOUNT_RECOVER CHECK RESTORE_TEST; do
+    for key in AUTOMOUNT_RECOVER CHECK RESTORE_TEST VERIFY; do
         value="$(target_var "${name}" "${key}")"
         if [[ -n "${value}" ]] && ! is_yes_no "${value}"; then
             log "ERROR: target '${name}': TARGET_${name^^}_${key} must be yes or no, got '${value}'"
@@ -1337,7 +1469,7 @@ check_setting_names() {
                 done
                 ;;
             BACKUP_*|REQUIRED_*|LOCAL_*|EXCLUDE_*|ONE_FILE*|LOCK_*|LOG_*|STATE_DIR*|KEEP_*|AUTO_*|RETRY_*|CHECK_*|\
-            ENABLED_*|SHRINK_*|RESTORE_*|MOUNT_*|MAIL_*|NOTIFY_*|HEALTHCHECK_*)
+            ENABLED_*|SHRINK_*|RESTORE_*|VERIFY_*|MOUNT_*|MAIL_*|NOTIFY_*|HEALTHCHECK_*)
                 [[ "${KNOWN_SETTINGS}" == *" ${var} "* ]] || known="no"
                 ;;
         esac
@@ -1445,7 +1577,7 @@ preflight() {
     # Numeric / yes-no settings.
     for key in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY \
                MOUNT_RECOVER_ATTEMPTS MOUNT_TRIGGER_TIMEOUT MOUNT_RETRY_DELAY MOUNT_FALLBACK_TIMEOUT \
-               NOTIFY_TIMEOUT SHRINK_GUARD_PERCENT; do
+               NOTIFY_TIMEOUT SHRINK_GUARD_PERCENT VERIFY_EVERY_DAYS VERIFY_PARTS VERIFY_TIMEOUT; do
         if ! is_uint "${!key}"; then
             fail "${key} must be a non-negative decimal integer without leading zeros, got '${!key}'"
         fi
@@ -1455,6 +1587,10 @@ preflight() {
     fi
     if (( SHRINK_GUARD_PERCENT > 100 )); then
         fail "SHRINK_GUARD_PERCENT must be 0-100, got ${SHRINK_GUARD_PERCENT}"
+    fi
+    # restic takes at most 256 parts; `timeout 0` means no limit.
+    if (( VERIFY_PARTS < 1 || VERIFY_PARTS > 256 )); then
+        fail "VERIFY_PARTS must be 1-256, got ${VERIFY_PARTS}"
     fi
     for key in ONE_FILE_SYSTEM AUTO_INIT MAIL_ON_WARNING MAIL_ON_SUCCESS LOCAL_RETENTION_WAITS_FOR_TARGETS; do
         if ! is_yes_no "${!key}"; then
@@ -1545,6 +1681,9 @@ preflight() {
     if is_world_readable "${LOCAL_PASSWORD_FILE}"; then
         log "WARNING: ${LOCAL_PASSWORD_FILE} is world-readable -- run: chmod 600 ${LOCAL_PASSWORD_FILE}"
     fi
+
+    # A dead source doesn't keep --status from showing the repositories.
+    [[ "${MODE}" != "status" ]] || return 0
 
     # Sources.
     if (( ${#SOURCES[@]} == 0 )); then
@@ -1860,11 +1999,13 @@ module_local_retention() (
         "${KEEP_DAILY}" "${KEEP_WEEKLY}" "${KEEP_MONTHLY}" "${KEEP_YEARLY}"
 )
 
-# module_target NAME -- copy snapshots to one target and apply retention
-# (or, in validate mode, only check that the target is usable).
+# module_target NAME [verify] -- copy snapshots to one target and apply
+# retention, or verify the target instead. With --validate only check that the
+# target is usable, with --status print its row of the table.
 module_target() (
     set +e
     local name="$1"
+    local action="${2:-copy}"
     local type repo password_file env_file mountpoint fstypes recover check restore_test
     local module_rc="${RC_OK}" retention_rc limit id mark have
     local -a keep_values=() keep_args=() copy_ids=()
@@ -1918,12 +2059,21 @@ module_target() (
             ;;
     esac
 
+    if [[ "${MODE}" == "status" ]]; then
+        status_repo "${name}" "target:${name}" "${repo}" "${password_file}"
+        return
+    fi
+
     if ! ensure_repo "${name}" "${repo}" "${password_file}" copy-chunker "${mountpoint}" "${fstypes}"; then
         return "${RC_FAIL}"
     fi
     [[ "${REPO_INIT_WARNED}" == "yes" ]] && module_rc="${RC_WARN}"
     if [[ "${MODE}" == "validate" ]]; then
         return "${RC_OK}"
+    fi
+    if [[ "${action}" == "verify" ]]; then
+        verify_repo "target:${name}" "${repo}" "${password_file}"
+        return
     fi
 
     keep_values=("$(target_var "${name}" KEEP_DAILY "${KEEP_DAILY}")"
@@ -2029,6 +2179,85 @@ module_local_check() (
     return "${RC_OK}"
 )
 
+module_local_verify() (
+    set +e
+    verify_repo "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}"
+)
+
+# duration SECONDS -- in one unit, e.g. "9 hours".
+duration() {
+    local n="$1" unit="second" step
+    (( n >= 0 )) || { printf 'in the future'; return; }
+    for step in "60 minute" "60 hour" "24 day"; do
+        (( n >= ${step% *} * (${step% *} == 24 ? 2 : 1) )) || break
+        n=$(( n / ${step% *} ))
+        unit="${step#* }"
+    done
+    printf '%s %s' "${n}" "${unit}"
+    (( n == 1 )) || printf 's'
+}
+
+# status_repo NAME LABEL REPO PASSWORD_FILE -- one row of the --status table
+# (read-only, no lock). Returns 1 if there is no snapshot or it can't be read.
+readonly STATUS_ROW='%-16s %-17s %-12s %-10s %s\n'
+status_repo() {
+    local name="$1" label="$2"
+    local json newest now ok verified="never" errors
+    now="$(date +%s)"
+    read -r _ ok _ < <(verify_state "${label}")
+    (( ok == 0 )) || verified="$(duration "$(( now - ok ))") ago"
+    errors="$(mktemp)" || return 1
+    if ! json="$(timeout -k "${TIMEOUT_KILL_AFTER}" "${STATUS_TIMEOUT}" "${RESTIC_BIN}" -r "$3" --password-file "$4" \
+        --no-lock snapshots --tag "${RESTIC_TAG}" --host "${RESTIC_HOST}" --json 2>"${errors}")"; then
+        log "[${name}] ERROR: could not list the snapshots: $(tail -n 1 "${errors}" | grep . || echo "no answer in ${STATUS_TIMEOUT}s")"
+        rm -f -- "${errors}"
+        # shellcheck disable=SC2059
+        printf "${STATUS_ROW}" "${name}" "NOT READABLE" "-" "-" "${verified}"
+        return 1
+    fi
+    rm -f -- "${errors}"
+    newest="$(newest_time "${json}")" || newest=""
+    if [[ -z "${newest}" ]]; then
+        # shellcheck disable=SC2059
+        printf "${STATUS_ROW}" "${name}" "none" "-" "0" "${verified}"
+        return 1
+    fi
+    # shellcheck disable=SC2059
+    printf "${STATUS_ROW}" "${name}" "$(date -d "@${newest}" '+%Y-%m-%d %H:%M')" "$(duration "$(( now - newest ))")" \
+        "$(grep -o '"time":"' <<< "${json}" | wc -l)" "${verified}"
+}
+
+# status_last_run -- the last run as remember_run kept it, and what else is
+# known without touching a repository. Returns 1 if it failed.
+status_last_run() {
+    local file started="" ended="" status="" subject="" line held rc=0
+    file="$(state_path last)"
+    if { read -r started ended status subject; } 2>/dev/null < "${file}" && is_uint "${ended:0:9}"; then
+        printf 'Last run: %s (%s ago, took %s): %s\n' "$(date -d "@${started}" '+%Y-%m-%d %H:%M')" \
+            "$(duration "$(( $(date +%s) - ended ))")" "$(duration "$(( ended - started ))")" "${subject}"
+        while IFS= read -r line; do
+            [[ "${line}" == *": OK" ]] || printf '  %s\n' "${line}"
+        done < <(tail -n +2 "${file}")
+        [[ "${status}" != "failure" ]] || rc=1
+    else
+        printf 'Last run: none recorded (kept since version 2.4.0)\n'
+    fi
+    # The lock is only tried if a run left its mark: taking it, even for a
+    # moment, could turn away a backup that is just starting.
+    file="$(state_path running)"
+    if [[ -e "${file}" ]]; then
+        if flock -n "${LOCK_FILE}" true 2>/dev/null; then
+            printf 'The run started %s was killed before it could report.\n' "$(head -n 1 "${file}")"
+            rc=1
+        else
+            printf 'A backup is running now, since %s.\n' "$(head -n 1 "${file}")"
+        fi
+    fi
+    held="$(sed -n 3p "$(state_path files)" 2>/dev/null)" || held=""
+    [[ -z "${held}" ]] || printf 'Retention is on hold since %s: many files went missing (see --accept-shrink).\n' "${held}"
+    return "${rc}"
+}
+
 # run_module MODULE [ARGS...] -- run MODULE and return its status. It runs in
 # the background because bash delays traps while a foreground command runs:
 # a signal sent only to this script (`docker stop`, `kill PID`) would wait
@@ -2095,6 +2324,26 @@ if [[ "${MODE}" == "accept-shrink" ]]; then
     rm -f -- "${baseline}"
     log "Shrink accepted (--accept-shrink): the next run takes the current state as normal"
     exit 0
+fi
+
+# ---- Status ----------------------------------------------------------------------
+if [[ "${MODE}" == "status" ]]; then
+    exit_code=0
+    # First: it needs no repository, and preflight exits if e.g. a disk is gone.
+    status_last_run || exit_code=1
+    echo
+    preflight
+    # shellcheck disable=SC2059
+    printf "${STATUS_ROW}" "Repository" "Newest snapshot" "Age" "Snapshots" "Data verified"
+    ( status_repo "local" "local" "${LOCAL_REPO}" "${LOCAL_PASSWORD_FILE}" ) || exit_code=1
+    for name in "${TARGETS[@]}"; do
+        row="$(module_target "${name}")" || exit_code=1
+        # Nothing came out if it couldn't be reached.
+        # shellcheck disable=SC2059
+        [[ -n "${row}" ]] || row="$(printf "${STATUS_ROW}" "${name}" "NOT REACHABLE" "-" "-" "-")"
+        printf '%s\n' "${row}"
+    done
+    exit "${exit_code}"
 fi
 
 preflight
@@ -2197,11 +2446,18 @@ record_module "local backup" "${rc}"
 local_backup_rc="${rc}"
 
 target_failed="no"
+# Repositories that worked in this run (labels as in verify_state).
+declare -a reachable=()
+if (( local_backup_rc == RC_OK || local_backup_rc == RC_WARN )); then
+    reachable+=("local")
+fi
 for name in "${TARGETS[@]}"; do
     rc=0; run_module module_target "${name}" || rc=$?
     record_module "target ${name}" "${rc}"
     if (( rc != RC_OK && rc != RC_WARN )); then
         target_failed="yes"
+    elif [[ "$(target_var "${name}" VERIFY yes)" == "yes" ]]; then
+        reachable+=("target:${name}")
     fi
 done
 
@@ -2221,6 +2477,16 @@ fi
 
 rc=0; run_module module_local_check || rc=$?
 record_module "local repository check" "${rc}"
+
+# Last, so that it can cost neither a backup nor a copy if it is cut off.
+verify_label="$(verify_pick "${reachable[@]}")"
+if [[ "${verify_label}" == "local" ]]; then
+    rc=0; run_module module_local_verify || rc=$?
+    record_module "verify local" "${rc}"
+elif [[ -n "${verify_label}" ]]; then
+    rc=0; run_module module_target "${verify_label#target:}" verify || rc=$?
+    record_module "verify ${verify_label#target:}" "${rc}"
+fi
 
 # ---- Wrap-up --------------------------------------------------------------------
 log "===== Summary ====="

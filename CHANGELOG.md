@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.0
+
+No breaking changes. Without new settings, a run does what it did before.
+
+### Added
+- **Verification of the data in every repository** (`VERIFY_EVERY_DAYS`, off by default). `restic check` only looks at the structure; this also reads part of the data back, from the targets too. One repository per run, each at most every `VERIFY_EVERY_DAYS` days, another part of the data each time. `VERIFY_PARTS`, `VERIFY_TIMEOUT` and `TARGET_<NAME>_VERIFY` control how much, how long and where.
+- **`--status`** shows the result of the last run and, for each repository, its newest snapshot, its age and when its data was last verified.
+
+### Changed
+- "Stopped by the time limit" is logged as a warning. The step it stopped still fails.
+
 ## 2.3.6
 
 No breaking changes, and the script works as before. Trivy now scans the repository on every change and once a week.
