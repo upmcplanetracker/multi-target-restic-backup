@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="2.3.5"
+readonly SCRIPT_VERSION="2.3.6"
 readonly RESTIC_MIN_VERSION="0.17.0"
 
 # Module return codes. Modules run in subshells, so the exit status is the
