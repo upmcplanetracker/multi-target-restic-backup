@@ -1306,7 +1306,7 @@ test_changed_sources_warn_once() {
     run_backup
     assert_eq "$(tail -n 1 "${T}/notify.log" | cut -d'|' -f1)" success "status of the run after that"
     assert_eq "$(grep -c "BACKUP_SOURCE changed" "${T}/log/backup.log")" 1 "times it was mentioned"
-    # What the warning is about, and the README's way out of it.
+    # What the warning is about, and the way out of it in docs/CONFIGURATION.md.
     local id
     id="$(local_restic snapshots --json --path "${T}/src2" 2>/dev/null | grep -o '"short_id":"[0-9a-f]*"' | tail -n 1 | cut -d'"' -f4)"
     [[ -n "${id}" ]] || fail_check "the old set's snapshot should still be there"

@@ -93,7 +93,7 @@ the files are back. If you deleted them on purpose, run
 ## 2.2.0
 
 Boundary hardening, third pass. Every item was reproduced on 2.1.1 and has a
-regression test unless marked (review). See "Upgrading to 2.2" in the README.
+regression test unless marked (review). See "Upgrading to 2.2" in docs/CONFIGURATION.md.
 
 ### Fixed -- silent data loss
 - **`ENABLED_TARGETS` as a bash array or over several lines used only its first element / line**; the other targets got no copies and the run said OK. Same in `install.sh` (automount drop-in).
